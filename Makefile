@@ -1,5 +1,5 @@
 PROJ_NAME     = SuperFudai
-SOURCE        = $(PROJ_NAME).m
+SOURCE        = $(PROJ_NAME).m SFOverlay.m
 DYLIB_OUT     = $(PROJ_NAME).dylib
 TEMP_DIR      = .build
 
@@ -47,7 +47,7 @@ $(TEMP_DIR):
 
 $(DYLIB_OUT): $(SOURCE) $(TEMP_DIR)
 	@echo "[>>] 编译 $(SOURCE) -> $(DYLIB_OUT) (arm64)..."
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $<
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(SOURCE)
 	@echo "[OK] dylib 已生成"
 
 strip: $(DYLIB_OUT)
