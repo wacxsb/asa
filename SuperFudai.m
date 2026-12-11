@@ -13,6 +13,7 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#include <string.h>
 
 #pragma mark - 类型别名
 
@@ -600,7 +601,7 @@ static void sf_onTick(void) {
     if (!g_enabled) return;
     if (sf_is_frozen()) return;
 
-    long long remain = -1;
+    __block long long remain = -1;
     sf_onMainSync( ^{
         if (g_remaining >= 0) {
             remain = g_remaining;
