@@ -14,6 +14,7 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <string.h>
+#import "SFOverlay.h"
 
 #pragma mark - 类型别名
 
@@ -290,6 +291,8 @@ static void sf_settle(BOOL win, NSString *from) {
                 [UIApplication sharedApplication].idleTimerDisabled = YES;
                 sf_stopTimer();
                 sf_log(@"★★★ 中奖 ★★★ 来源=%@，自动流程已冻结，停在界面等手动处理", from);
+                [SFOverlay toast:@"★★ 中奖 ★★"];
+                [SFOverlay updateStatus:@"★已中奖·冻结"];
             } else {
                 sf_log(@"中奖（来源=%@），freezeOnWin=NO，继续下一轮", from);
                 sf_armNewRound();
@@ -298,6 +301,7 @@ static void sf_settle(BOOL win, NSString *from) {
         }
 
         sf_log(@"未中奖（来源=%@）", from);
+                [SFOverlay updateStatus:@"未中奖·继续"];
         if (g_retryOnLose) {
             if (g_maxRounds > 0 && g_rounds >= g_maxRounds) {
                 sf_log(@"已达最大轮次 %ld，停止", (long)g_maxRounds);
@@ -375,7 +379,7 @@ static void sf_fireJoin(void) {
 
         @try {
             ((SF_ImpV0)objc_msgSend)(target, sel);
-            sf_log(@"参与调用已发出");
+            sf_log(@"参与调用已发出");[SFOverlay updateStatus:@"参与中·等开奖"];
         } @catch (__unused NSException *e) {
             sf_log(@"参与调用异常 %@", e.reason ?: @"");
             g_joined = NO;
@@ -619,7 +623,7 @@ static void sf_onTick(void) {
         __block BOOL already = NO;
         sf_onMainSync( ^{ already = g_joined; });
         if (!already) {
-            sf_log(@"触发参与（剩余 %lld 秒 <= 阈值 %ld）", remain, (long)g_threshold);
+            sf_log(@"触发参与（剩余 %lld 秒 <= 阈值 %ld）", remain, (long)g_threshold);[SFOverlay updateStatus:[NSString stringWithFormat:@"倒计时 %lld 秒", remain]];
             sf_fireJoin();
         }
     }
@@ -655,7 +659,8 @@ static void sf_boot(void) {
 
     sf_installHooks();
     sf_startTimer();
-    sf_log(@"就绪。进直播间开一个超级福袋，看 SF.log");
+    sf_log(@"就绪。进直播间开一个超级福袋，看 SF.log");[SFOverlay install];
+    [SFOverlay updateStatus:@"就绪·等福袋"];
 }
 
 // AwemeCore 与主二进制同级依赖，constructor 时它的类未必 realize 完，
