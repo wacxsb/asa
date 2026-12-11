@@ -1,4 +1,4 @@
-name: Build iOS Dylib
+name: Build SuperFudai
 
 on:
   push:
@@ -12,7 +12,7 @@ jobs:
     runs-on: macos-latest
 
     steps:
-    - name: Checkout code
+    - name: Checkout
       uses: actions/checkout@v4
 
     - name: Select Xcode with iPhoneOS SDK
@@ -20,7 +20,6 @@ jobs:
         set -e
         echo "== available Xcodes =="
         ls -d /Applications/Xcode*.app 2>/dev/null || true
-        echo "== current selection =="
         xcode-select -p
 
         SDKROOT_NOW=$(xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || true)
@@ -42,42 +41,37 @@ jobs:
         echo "::error::No Xcode with iPhoneOS SDK found"
         exit 1
 
-    - name: Check toolchain
+    - name: Toolchain
       run: |
         xcodebuild -version
         xcrun --sdk iphoneos --show-sdk-path
         clang --version
 
-    - name: Build dylib
+    - name: Build
       run: |
         set -e
         make install
-        echo "== artifact =="
-        ls -lh SuperRedPacketAuto.dylib
-        file SuperRedPacketAuto.dylib
+        ls -lh SuperFudai.dylib
+        file SuperFudai.dylib
 
-    - name: Verify dylib
+    - name: Verify
       run: |
         set -e
-        echo "== architectures =="
-        lipo -info SuperRedPacketAuto.dylib
-        echo "== linked frameworks =="
-        otool -L SuperRedPacketAuto.dylib
-        echo "== exported srpa_ hooks =="
-        nm -gU SuperRedPacketAuto.dylib | grep srpa_ || echo "(no srpa_ exports — hooks are internal, OK)"
+        lipo -info SuperFudai.dylib
+        otool -L SuperFudai.dylib
 
-    - name: Upload dylib artifact
+    - name: Upload artifact
       uses: actions/upload-artifact@v4
       with:
-        name: SuperRedPacketAuto-dylib
-        path: SuperRedPacketAuto.dylib
+        name: SuperFudai-dylib
+        path: SuperFudai.dylib
         retention-days: 30
         if-no-files-found: error
 
-    - name: Create release on tag
+    - name: Release on tag
       if: startsWith(github.ref, 'refs/tags/')
       uses: softprops/action-gh-release@v2
       with:
-        files: SuperRedPacketAuto.dylib
+        files: SuperFudai.dylib
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
