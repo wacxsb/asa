@@ -1,0 +1,6 @@
+.build/
+*.dylib
+*.o
+*.dSYM/
+.DS_Store
+Thumbs.db
