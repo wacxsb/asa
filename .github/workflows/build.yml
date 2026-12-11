@@ -1,0 +1,83 @@
+name: Build iOS Dylib
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Select Xcode with iPhoneOS SDK
+      run: |
+        set -e
+        echo "== available Xcodes =="
+        ls -d /Applications/Xcode*.app 2>/dev/null || true
+        echo "== current selection =="
+        xcode-select -p
+
+        SDKROOT_NOW=$(xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || true)
+        if [ -n "$SDKROOT_NOW" ] && [ -d "$SDKROOT_NOW" ]; then
+          echo "Using default SDK: $SDKROOT_NOW"
+          exit 0
+        fi
+
+        echo "Default has no iPhoneOS SDK, probing each Xcode..."
+        for app in $(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V); do
+          dev="$app/Contents/Developer"
+          sdk=$(ls -d "$dev/Platforms/iPhoneOS.platform/Developer/SDKs/"*.sdk 2>/dev/null | tail -1 || true)
+          if [ -n "$sdk" ]; then
+            echo "Selecting $dev (SDK: $sdk)"
+            sudo xcode-select -s "$dev"
+            exit 0
+          fi
+        done
+        echo "::error::No Xcode with iPhoneOS SDK found"
+        exit 1
+
+    - name: Check toolchain
+      run: |
+        xcodebuild -version
+        xcrun --sdk iphoneos --show-sdk-path
+        clang --version
+
+    - name: Build dylib
+      run: |
+        set -e
+        make install
+        echo "== artifact =="
+        ls -lh SuperRedPacketAuto.dylib
+        file SuperRedPacketAuto.dylib
+
+    - name: Verify dylib
+      run: |
+        set -e
+        echo "== architectures =="
+        lipo -info SuperRedPacketAuto.dylib
+        echo "== linked frameworks =="
+        otool -L SuperRedPacketAuto.dylib
+        echo "== exported srpa_ hooks =="
+        nm -gU SuperRedPacketAuto.dylib | grep srpa_ || echo "(no srpa_ exports — hooks are internal, OK)"
+
+    - name: Upload dylib artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: SuperRedPacketAuto-dylib
+        path: SuperRedPacketAuto.dylib
+        retention-days: 30
+        if-no-files-found: error
+
+    - name: Create release on tag
+      if: startsWith(github.ref, 'refs/tags/')
+      uses: softprops/action-gh-release@v2
+      with:
+        files: SuperRedPacketAuto.dylib
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
