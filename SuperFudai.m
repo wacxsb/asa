@@ -235,9 +235,14 @@ static void sf_absorbModel(id obj) {
         }
     });
 
-    if (changed) {
-        sf_log(@"模型 lottery=%@ room=%@ anchor=%@",
-               g_lotteryId ?: @"-", g_roomId ?: @"-", g_anchorId ?: @"-");
+    static NSString *lastSig = nil;
+    NSString *sig = [NSString stringWithFormat:@"%@|%@|%@",
+                     g_lotteryId ?: @"", g_roomId ?: @"", g_anchorId ?: @""];
+    if (![sig isEqualToString:lastSig ?: @""]) {
+        lastSig = sig;
+        sf_log(@"[MODEL] class=%@ lottery=%@ room=%@ anchor=%@ changed=%d",
+               NSStringFromClass([obj class]),
+               g_lotteryId ?: @"-", g_roomId ?: @"-", g_anchorId ?: @"-", (int)changed);
     }
 }
 
@@ -260,8 +265,11 @@ static void sf_absorbCountdown(long long num, id obj) {
         g_active = YES;
         cur = v;
     });
-    if (cur <= (long long)g_threshold && cur > 0) {
-        sf_log(@"倒计时 %lld 秒（阈值 %ld）", cur, (long)g_threshold);
+    static long long lastShown = -999;
+    if (cur != lastShown) {
+        lastShown = cur;
+        sf_log(@"[CD] remain=%lld (threshold=%ld) src=%@",
+               cur, (long)g_threshold, obj ? NSStringFromClass([obj class]) : @"setter-arg");
     }
 }
 
@@ -502,8 +510,22 @@ static BOOL sf_selMatches(SEL sel, SFKind *outKind) {
 
 #pragma mark - 分发
 
+static NSMutableDictionary *g_fireCounts;
 static void sf_dispatch(SFKind kind, id self, id obj, long long num) {
     if (!self) return;
+    @try {
+        @synchronized ([SFOverlay class]) {
+            if (!g_fireCounts) g_fireCounts = [NSMutableDictionary new];
+            NSString *k = [NSString stringWithFormat:@"%ld:%@", (long)kind, NSStringFromClass([self class])];
+            NSInteger n = [g_fireCounts[k] integerValue] + 1;
+            g_fireCounts[k] = @(n);
+            if (n <= 3) {
+                sf_log(@"[HIT] kind=%ld class=%@ obj=%@ n=%ld",
+                       (long)kind, NSStringFromClass([self class]),
+                       obj ? NSStringFromClass([obj class]) : @"-", (long)n);
+            }
+        }
+    } @catch (__unused NSException *e) {}
     dispatch_async(dispatch_get_main_queue(), ^{
         switch (kind) {
             case SFKindModel:     sf_absorbModel(obj ?: self); break;
@@ -666,8 +688,19 @@ static void sf_onTick(void) {
         }
     }
 
-    if (remain < 0 || remain > 86400) return;
-
+    static long long lastTickShown = -999;
+    if (remain < 0) {
+        if (lastTickShown != -998) { lastTickShown = -998;
+            sf_log(@"[TICK] 无剩余秒 (model=%@ probe=%@)",
+                   g_model ? NSStringFromClass([g_model class]) : @"nil",
+                   (g_model && [g_model respondsToSelector:NSSelectorFromString(@"getCurrentLotteryRemainTime")]) ? @"yes" : @"no"); }
+        return;
+    }
+    if (remain > 86400) return;
+    if (remain != lastTickShown) {
+        lastTickShown = remain;
+        sf_log(@"[TICK] remain=%lld", remain);
+    }
     sf_onMainSync( ^{ g_remaining = remain; });
 
     if (remain > 0 && remain <= (long long)g_threshold) {
