@@ -784,6 +784,26 @@ static NSInteger  g_thresholdLocal = 5;
 static NSInteger  g_cooldownLocal  = 3;
 static BOOL       g_enabledLocal   = YES;
 
+// iOS 13+ scene API 取 keyWindow，避开 UIApplication.keyWindow 的 deprecation
+static UIWindow *SFKeyWindow(void) {
+    UIWindow *fallback = nil;
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+            if (sc.activationState != UISceneActivationStateForegroundActive) continue;
+            if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)sc).windows) {
+                if (w.isKeyWindow) return w;
+                if (!fallback && !w.hidden && w.alpha > 0.01) fallback = w;
+            }
+        }
+        return fallback;
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    return UIApplication.sharedApplication.keyWindow ?: UIApplication.sharedApplication.windows.firstObject;
+#pragma clang diagnostic pop
+}
+
 static void sf_ui(void (^b)(void)) {
     if ([NSThread isMainThread]) b();
     else dispatch_async(dispatch_get_main_queue(), b);
@@ -950,8 +970,7 @@ static UIView *sf_buildPanel(UIWindow *w) {
     sf_ui(^{
         if (g_badge) return;
 
-        UIWindow *w = [UIApplication sharedApplication].keyWindow
-                   ?: [UIApplication sharedApplication].windows.firstObject;
+        UIWindow *w = SFKeyWindow();
         if (!w) {
             // launch 时 keyWindow 可能还没起来，退避重试
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
@@ -1000,8 +1019,7 @@ static UIView *sf_buildPanel(UIWindow *w) {
 + (void)toast:(NSString *)msg {
     if (!msg) return;
     sf_ui(^{
-        UIWindow *w = [UIApplication sharedApplication].keyWindow
-                   ?: [UIApplication sharedApplication].windows.firstObject;
+        UIWindow *w = SFKeyWindow();
         if (!w) return;
 
         CGFloat tw = MIN(320, w.bounds.size.width - 40);
@@ -1033,8 +1051,7 @@ static UIView *sf_buildPanel(UIWindow *w) {
 
 + (void)onTap {
     sf_ui(^{
-        UIWindow *w = [UIApplication sharedApplication].keyWindow
-                   ?: [UIApplication sharedApplication].windows.firstObject;
+        UIWindow *w = SFKeyWindow();
         if (!w || !g_badge) return;
 
         if (g_open && g_panel) {
