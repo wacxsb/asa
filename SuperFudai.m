@@ -2,6 +2,18 @@
 //  SuperFudai.m
 //  抖音直播间「超级福袋」自动参与 dylib
 //
+//  架构
+//  ---------------------------------------------------------------------------
+//  1. 选择器驱动：运行时枚举全部类，谁实现目标 selector 就钩谁。
+//     类名改了不影响，不需要事先知道类名。
+//  2. 签名安全：挂钩前查 method type encoding，参数是对象还是标量、返回是不是
+//     void，一律按编码决定，绝不把标量寄存器当指针解引用。
+//  3. 福袋面板由 Lynx 渲染，递归 UIView 树找不到 UIButton。
+//     参与走内部接口，签名 / token 全走 App 自己的代码路径。
+//  4. 配置 Documents/SFConfig.plist，改参数不必重编译。
+//  5. 日志 Documents/SF.log，不接 Xcode 也能取。
+//  6. 状态变更全部收敛到主队列，避免多线程竞争。
+//
 //  行为
 //  ---------------------------------------------------------------------------
 //  - 倒计时剩余 <= threshold 秒时自动参与
@@ -14,7 +26,12 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <string.h>
-#import "SFOverlay.h"
+
+@interface SFOverlay : NSObject
++ (void)install;                          // 挂到 keyWindow，装不上会自动重试
++ (void)updateStatus:(NSString *)status;  // 更新浮标文字
++ (void)toast:(NSString *)msg;            // 顶部闪一下，2 秒消失
+@end
 
 #pragma mark - 类型别名
 
@@ -208,8 +225,8 @@ static void sf_absorbModel(id obj) {
             Class c = NSClassFromString(cn);
             if (c && [obj isKindOfClass:c]) {
                 g_joinClass = c;
-                for (NSString *sn in @[@"joinLottery", @"applyLottery", @"participate",
-                                       @"join", @"apply", @"onJoinClick", @"grabLottery"]) {
+                for (NSString *sn in @[@"onLotteryButtonClick", @"lotteryClicked",
+                                       @"lotteryItemClick", @"lotteryItemDidClick"]) {
                     SEL s = NSSelectorFromString(sn);
                     if ([obj respondsToSelector:s]) { g_joinSel = s; break; }
                 }
@@ -301,7 +318,7 @@ static void sf_settle(BOOL win, NSString *from) {
         }
 
         sf_log(@"未中奖（来源=%@）", from);
-                [SFOverlay updateStatus:@"未中奖·继续"];
+        [SFOverlay updateStatus:@"未中奖·继续"];
         if (g_retryOnLose) {
             if (g_maxRounds > 0 && g_rounds >= g_maxRounds) {
                 sf_log(@"已达最大轮次 %ld，停止", (long)g_maxRounds);
@@ -335,12 +352,16 @@ static void sf_fireJoin(void) {
             return;
         }
 
+        // 真实参与入口：onLotteryButtonClick（零参按钮 handler，AwemeCore 实测）
         id target = g_model;
-        Class cls = g_joinClass;
-        SEL sel = g_joinSel;
+        BOOL ok = (target && [target respondsToSelector:@selector(onLotteryButtonClick)]);
 
-        if (!target || !cls || !sel) {
-            for (NSString *cn in g_joinClassNames) {
+        if (!ok) {
+            for (NSString *cn in @[@"AWELiveCommercialLotteryComponent",
+                                   @"AWELiveCommercialLotteryFloatingView",
+                                   @"IESLiveLotteryStore",
+                                   @"IESLiveLotteryFloatingView",
+                                   @"IESLiveLotteryApi"]) {
                 Class c = NSClassFromString(cn);
                 if (!c) continue;
                 id inst = nil;
@@ -352,41 +373,67 @@ static void sf_fireJoin(void) {
                         if (inst) break;
                     }
                 }
-                for (NSString *sn in @[@"joinLottery", @"applyLottery", @"participate",
-                                       @"join", @"apply", @"onJoinClick", @"grabLottery"]) {
-                    SEL s = NSSelectorFromString(sn);
-                    if (inst && [inst respondsToSelector:s]) {
-                        target = inst; cls = c; sel = s;
-                        break;
-                    }
+                if (inst && [inst respondsToSelector:@selector(onLotteryButtonClick)]) {
+                    target = inst; ok = YES; break;
                 }
-                if (target && sel) break;
             }
         }
 
-        if (!target || !sel) {
-            sf_log(@"未找到参与入口，跳过本次（模型=%@）",
+        if (!ok) {
+            sf_log(@"未找到 onLotteryButtonClick，跳过（target=%@）",
                    target ? NSStringFromClass([target class]) : @"nil");
             return;
         }
 
-        g_rounds += 1;
-        g_joined = YES;
-        g_lastJoinAt = [NSDate date];
-
-        sf_log(@"第 %ld 轮参与 → %@ %@", (long)g_rounds,
-               NSStringFromClass(cls), NSStringFromSelector(sel));
-
-        @try {
-            ((SF_ImpV0)objc_msgSend)(target, sel);
-            sf_log(@"参与调用已发出");[SFOverlay updateStatus:@"参与中·等开奖"];
-        } @catch (__unused NSException *e) {
-            sf_log(@"参与调用异常 %@", e.reason ?: @"");
-            g_joined = NO;
+        // 第一步：开面板。真实流程必须先点浮层，否则按钮 handler 内部状态不齐
+        id opener = target;
+        if (![opener respondsToSelector:@selector(lotteryFloatingViewClicked)]) {
+            Class fc = NSClassFromString(@"AWELiveCommercialLotteryFloatingView");
+            if (fc) {
+                for (NSString *sm in @[@"sharedInstance", @"shared", @"sharedManager"]) {
+                    SEL s = NSSelectorFromString(sm);
+                    if ([fc respondsToSelector:s]) {
+                        id f = ((SF_MsgSend0)objc_msgSend)((id)fc, s);
+                        if (f && [f respondsToSelector:@selector(lotteryFloatingViewClicked)]) {
+                            opener = f; break;
+                        }
+                    }
+                }
+            }
         }
+
+        void (^doJoin)(void) = ^{
+            if (g_frozen) return;
+            g_rounds += 1;
+            g_joined = YES;
+            g_lastJoinAt = [NSDate date];
+            sf_log(@"第 %ld 轮参与 → %@ onLotteryButtonClick",
+                   (long)g_rounds, NSStringFromClass([target class]));
+            @try {
+                ((SF_ImpV0)objc_msgSend)(target, @selector(onLotteryButtonClick));
+                sf_log(@"参调用已发出");
+                [SFOverlay updateStatus:@"参与中·等开奖"];
+            } @catch (__unused NSException *e) {
+                sf_log(@"参与调用异常 %@", e.reason ?: @"");
+                g_joined = NO;
+            }
+        };
+
+        if (opener && [opener respondsToSelector:@selector(lotteryFloatingViewClicked)]) {
+            @try {
+                ((SF_ImpV0)objc_msgSend)(opener, @selector(lotteryFloatingViewClicked));
+                sf_log(@"① 开面板 → %@", NSStringFromClass([opener class]));
+            } @catch (__unused NSException *e) {
+                sf_log(@"开面板异常 %@", e.reason ?: @"");
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), doJoin);
+            return;
+        }
+
+        doJoin();
     });
 }
-
 #pragma mark - 选择器表
 
 typedef NS_ENUM(NSInteger, SFKind) {
@@ -394,6 +441,7 @@ typedef NS_ENUM(NSInteger, SFKind) {
     SFKindCountdown,
     SFKindResult,
     SFKindJoin,
+    SFKindOpen,
 };
 
 typedef struct {
@@ -402,44 +450,29 @@ typedef struct {
 } SFNeedle;
 
 static const SFNeedle kNeedles[] = {
-    { "setlottery",       SFKindModel     },
-    { "updatelottery",    SFKindModel     },
-    { "bindlottery",      SFKindModel     },
-    { "setluckybag",      SFKindModel     },
-    { "setfudai",         SFKindModel     },
-    { "setbenefit",       SFKindModel     },
-    { "setjackpot",       SFKindModel     },
-    { "setactivity",      SFKindModel     },
+    // ---- 真实 selector（AwemeCore __objc_methname 实测，见 sel_lottery.txt）----
+    { "p_receiveLotteryModel",         SFKindModel     },
+    { "setLotteryModel",               SFKindModel     },
+    { "setLotteryInfo",                SFKindModel     },
+    { "setCurrentLottery",             SFKindModel     },
+    { "setLotteryConfig",              SFKindModel     },
 
-    { "setremaintime",    SFKindCountdown },
-    { "setlefttime",      SFKindCountdown },
-    { "setleftseconds",   SFKindCountdown },
-    { "setcountdown",     SFKindCountdown },
-    { "setsurplus",       SFKindCountdown },
-    { "settimedown",      SFKindCountdown },
-    { "setdrawtime",      SFKindCountdown },
-    { "setendtime",       SFKindCountdown },
+    { "p_countDownLottery",            SFKindCountdown },
+    { "p_handleLotteryCountDown",      SFKindCountdown },
+    { "setLotteryDrawTime",            SFKindCountdown },
 
-    { "setiswin",         SFKindResult    },
-    { "setwin",           SFKindResult    },
-    { "setresult",        SFKindResult    },
-    { "setawardlist",     SFKindResult    },
-    { "setprizelist",     SFKindResult    },
-    { "onlotteryresult",  SFKindResult    },
-    { "handlelotteryresult", SFKindResult },
-    { "lotterydidfinish", SFKindResult    },
-    { "onlotteryend",     SFKindResult    },
-    { "onwinresult",      SFKindResult    },
+    { "receivedLotteryEndForResult",   SFKindResult    },
+    { "receivedLotteryNotApproved",    SFKindResult    },
+    { "checkToShowLotteryResult",      SFKindResult    },
+    { "setLotteryResultResponseModel", SFKindResult    },
+    { "setDrawLotteryResult",          SFKindResult    },
 
-    { "joinlottery",      SFKindJoin      },
-    { "applylottery",     SFKindJoin      },
-    { "participat",       SFKindJoin      },
-    { "onjoinclick",      SFKindJoin      },
-    { "joinclick",        SFKindJoin      },
-    { "grablottery",      SFKindJoin      },
-    { "ongrab",           SFKindJoin      },
-    { "joinactivity",     SFKindJoin      },
-    { "receiveaward",     SFKindJoin      },
+    { "onLotteryButtonClick",          SFKindJoin      },
+    { "lotteryClicked",                SFKindJoin      },
+    { "lotteryItemClick",              SFKindJoin      },
+    { "lotteryItemDidClick",           SFKindJoin      },
+
+    { "lotteryFloatingViewClicked",    SFKindOpen      },
 };
 static const NSUInteger kNeedleCount = sizeof(kNeedles) / sizeof(kNeedles[0]);
 
@@ -477,6 +510,7 @@ static void sf_dispatch(SFKind kind, id self, id obj, long long num) {
             case SFKindCountdown: sf_absorbCountdown(num, obj); break;
             case SFKindResult:    sf_absorbResult(obj, num); break;
             case SFKindJoin:      break;
+            case SFKindOpen:      break;
         }
     });
 }
@@ -581,7 +615,7 @@ static void sf_installHooks(void) {
             if ([seen containsObject:key]) continue;
             [seen addObject:key];
 
-            if (kind == SFKindJoin) {
+            if (kind == SFKindJoin || kind == SFKindOpen) {
                 NSString *cn = [NSString stringWithUTF8String:cname];
                 if (![g_joinClassNames containsObject:cn]) {
                     [g_joinClassNames addObject:cn];
@@ -614,16 +648,34 @@ static void sf_onTick(void) {
         }
     });
 
+    // 主动问 getCurrentLotteryRemainTime（真实 getter）
+    if (remain < 0) {
+        id probe = g_model;
+        SEL rs = NSSelectorFromString(@"getCurrentLotteryRemainTime");
+        if (probe && [probe respondsToSelector:rs]) {
+            @try {
+                NSMethodSignature *ms = [probe methodSignatureForSelector:rs];
+                if (ms.methodReturnLength >= 8) {
+                    long long got = ((long long (*)(id, SEL))objc_msgSend)(probe, rs);
+                    if (got >= 0 && got < 86400) remain = got;
+                } else if (ms.methodReturnLength == 4) {
+                    int got = ((int (*)(id, SEL))objc_msgSend)(probe, rs);
+                    if (got >= 0 && got < 86400) remain = got;
+                }
+            } @catch (__unused NSException *e) { }
+        }
+    }
+
     if (remain < 0 || remain > 86400) return;
 
-    // 剩余时间自行衰减，不依赖 App 再推
     sf_onMainSync( ^{ g_remaining = remain; });
 
     if (remain > 0 && remain <= (long long)g_threshold) {
         __block BOOL already = NO;
         sf_onMainSync( ^{ already = g_joined; });
         if (!already) {
-            sf_log(@"触发参与（剩余 %lld 秒 <= 阈值 %ld）", remain, (long)g_threshold);[SFOverlay updateStatus:[NSString stringWithFormat:@"倒计时 %lld 秒", remain]];
+            sf_log(@"触发参与（剩余 %lld 秒 <= 阈值 %ld）", remain, (long)g_threshold);
+            [SFOverlay updateStatus:[NSString stringWithFormat:@"倒计时 %lld 秒", remain]];
             sf_fireJoin();
         }
     }
@@ -659,7 +711,8 @@ static void sf_boot(void) {
 
     sf_installHooks();
     sf_startTimer();
-    sf_log(@"就绪。进直播间开一个超级福袋，看 SF.log");[SFOverlay install];
+    sf_log(@"就绪。进直播间开一个超级福袋，看 SF.log");
+    [SFOverlay install];
     [SFOverlay updateStatus:@"就绪·等福袋"];
 }
 
@@ -714,3 +767,364 @@ NSString *sf_dumpState(void) {
         g_model ? NSStringFromClass([g_model class]) : @"-",
         g_joinSel ? NSStringFromSelector(g_joinSel) : @"-"];
 }
+
+// ========================== SFOverlay (内联) ==========================
+
+// SFOverlay.m — 可见状态浮标
+// 只做 UI，不碰任何 App 类。挂在 keyWindow 上，不影响福袋面板的命中测试。
+
+#import <UIKit/UIKit.h>
+
+
+static UILabel   *g_badge;     // 角标
+static UIView    *g_panel;     // 展开面板
+static BOOL       g_open = NO;
+static NSString  *g_status = @"待机";
+static NSInteger  g_thresholdLocal = 5;
+static NSInteger  g_cooldownLocal  = 3;
+static BOOL       g_enabledLocal   = YES;
+
+static void sf_ui(void (^b)(void)) {
+    if ([NSThread isMainThread]) b();
+    else dispatch_async(dispatch_get_main_queue(), b);
+}
+
+static NSString *sf_docPath(NSString *name) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                     NSUserDomainMask, YES).firstObject;
+    return [docs stringByAppendingPathComponent:name];
+}
+
+#pragma mark - 面板部件
+
+static UILabel *mkLabel(NSString *text, UIFont *font, UIColor *color) {
+    UILabel *l = [UILabel new];
+    l.text = text;
+    l.font = font;
+    l.textColor = color;
+    l.numberOfLines = 0;
+    return l;
+}
+
+static UIButton *mkButton(NSString *title, UIColor *bg, UIColor *fg, id target, SEL sel) {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:fg forState:UIControlStateNormal];
+    b.backgroundColor = bg;
+    b.layer.cornerRadius = 8;
+    b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    [b addTarget:target action:sel forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
+
+#pragma mark - 日志尾巴
+
+static NSString *sf_logTail(NSUInteger bytes) {
+    NSString *p = sf_docPath(@"SF.log");
+    NSData *d = [NSData dataWithContentsOfFile:p];
+    if (!d) return @"(SF.log 不存在)";
+    if (d.length > bytes) d = [d subdataWithRange:NSMakeRange(d.length - bytes, bytes)];
+    NSString *s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: @"";
+    return s.length ? s : @"(空)";
+}
+
+#pragma mark - 面板构建
+
+static UIView *sf_buildPanel(UIWindow *w) {
+    CGFloat W = MIN(320, w.bounds.size.width - 32);
+    CGFloat H = 300;
+    UIView *p = [[UIView alloc] initWithFrame:CGRectMake(16, 120, W, H)];
+    p.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.96];
+    p.layer.cornerRadius = 14;
+    p.layer.borderWidth = 1;
+    p.layer.borderColor = [UIColor colorWithWhite:0.25 alpha:1].CGColor;
+
+    CGFloat y = 12;
+    UILabel *title = mkLabel(@"SuperFudai",
+                             [UIFont boldSystemFontOfSize:16],
+                             [UIColor whiteColor]);
+    title.frame = CGRectMake(14, y, W - 28, 22);
+    [p addSubview:title];
+    y += 28;
+
+    UILabel *state = mkLabel(g_status,
+                             [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightRegular],
+                             [UIColor colorWithRed:1 green:0.72 blue:0.3 alpha:1]);
+    state.frame = CGRectMake(14, y, W - 28, 40);
+    state.tag = 100;
+    [p addSubview:state];
+    y += 46;
+
+    // 阈值
+    UILabel *lth = mkLabel(@"剩余多少秒参与",
+                           [UIFont systemFontOfSize:12],
+                           [UIColor lightGrayColor]);
+    lth.frame = CGRectMake(14, y, W - 28, 18);
+    [p addSubview:lth];
+    y += 20;
+
+    UISlider *sth = [[UISlider alloc] initWithFrame:CGRectMake(14, y, W - 80, 30)];
+    sth.minimumValue = 1;
+    sth.maximumValue = 30;
+    sth.value = (float)g_thresholdLocal;
+    sth.tag = 101;
+    [sth addTarget:[SFOverlay class] action:@selector(onThreshold:)
+        forControlEvents:UIControlEventValueChanged];
+    [p addSubview:sth];
+
+    UILabel *vth = mkLabel([NSString stringWithFormat:@"%ld 秒", (long)g_thresholdLocal],
+                           [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium],
+                           [UIColor whiteColor]);
+    vth.frame = CGRectMake(W - 60, y, 46, 30);
+    vth.tag = 102;
+    [p addSubview:vth];
+    y += 38;
+
+    // 冷却
+    UILabel *lcd = mkLabel(@"两次参与最小间隔",
+                           [UIFont systemFontOfSize:12],
+                           [UIColor lightGrayColor]);
+    lcd.frame = CGRectMake(14, y, W - 28, 18);
+    [p addSubview:lcd];
+    y += 20;
+
+    UISlider *scd = [[UISlider alloc] initWithFrame:CGRectMake(14, y, W - 80, 30)];
+    scd.minimumValue = 0;
+    scd.maximumValue = 15;
+    scd.value = (float)g_cooldownLocal;
+    scd.tag = 103;
+    [scd addTarget:[SFOverlay class] action:@selector(onCooldown:)
+        forControlEvents:UIControlEventValueChanged];
+    [p addSubview:scd];
+
+    UILabel *vcd = mkLabel([NSString stringWithFormat:@"%ld 秒", (long)g_cooldownLocal],
+                           [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium],
+                           [UIColor whiteColor]);
+    vcd.frame = CGRectMake(W - 60, y, 46, 30);
+    vcd.tag = 104;
+    [p addSubview:vcd];
+    y += 38;
+
+    // 按钮行
+    UIButton *b1 = mkButton(g_enabledLocal ? @"暂停" : @"启动",
+                            [UIColor colorWithRed:0.2 green:0.5 blue:1 alpha:1],
+                            [UIColor whiteColor],
+                            [SFOverlay class], @selector(onToggle));
+    b1.frame = CGRectMake(14, y, (W - 40) / 3, 34);
+    [p addSubview:b1];
+
+    UIButton *b2 = mkButton(@"解冻",
+                            [UIColor colorWithRed:0.2 green:0.7 blue:0.35 alpha:1],
+                            [UIColor whiteColor],
+                            [SFOverlay class], @selector(onUnfreeze));
+    b2.frame = CGRectMake(14 + (W - 40) / 3 + 6, y, (W - 40) / 3, 34);
+    [p addSubview:b2];
+
+    UIButton *b3 = mkButton(@"刷新日志",
+                            [UIColor colorWithWhite:0.25 alpha:1],
+                            [UIColor whiteColor],
+                            [SFOverlay class], @selector(onRefresh));
+    b3.frame = CGRectMake(14 + 2 * ((W - 40) / 3 + 6), y, (W - 40) / 3, 34);
+    [p addSubview:b3];
+    y += 42;
+
+    // 日志尾巴
+    UITextView *log = [[UITextView alloc] initWithFrame:CGRectMake(14, y, W - 28, H - y - 12)];
+    log.editable = NO;
+    log.backgroundColor = [UIColor colorWithWhite:0.03 alpha:1];
+    log.textColor = [UIColor colorWithWhite:0.8 alpha:1];
+    log.font = [UIFont fontWithName:@"Menlo" size:9] ?: [UIFont systemFontOfSize:9];
+    log.layer.cornerRadius = 8;
+    log.text = sf_logTail(3000);
+    log.tag = 105;
+    [p addSubview:log];
+
+    return p;
+}
+
+#pragma mark - 安装
+
+@implementation SFOverlay
+
++ (void)install {
+    sf_ui(^{
+        if (g_badge) return;
+
+        UIWindow *w = [UIApplication sharedApplication].keyWindow
+                   ?: [UIApplication sharedApplication].windows.firstObject;
+        if (!w) {
+            // launch 时 keyWindow 可能还没起来，退避重试
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ [self install]; });
+            return;
+        }
+
+        CGFloat bw = 64, bh = 30;
+        g_badge = [[UILabel alloc] initWithFrame:CGRectMake(w.bounds.size.width - bw - 12, 92, bw, bh)];
+        g_badge.text = @"SF ●";
+        g_badge.textAlignment = NSTextAlignmentCenter;
+        g_badge.font = [UIFont boldSystemFontOfSize:13];
+        g_badge.textColor = [UIColor whiteColor];
+        g_badge.backgroundColor = [UIColor colorWithRed:0.85 green:0.35 blue:0.1 alpha:0.92];
+        g_badge.layer.cornerRadius = 15;
+        g_badge.layer.masksToBounds = YES;
+        g_badge.userInteractionEnabled = YES;
+        [w addSubview:g_badge];
+
+        UITapGestureRecognizer *tap =
+            [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onTap)];
+        [g_badge addGestureRecognizer:tap];
+
+        UIPanGestureRecognizer *pan =
+            [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)];
+        [g_badge addGestureRecognizer:pan];
+
+        [self updateStatus:g_status];
+    });
+}
+
++ (void)updateStatus:(NSString *)status {
+    if (!status) return;
+    sf_ui(^{
+        g_status = status;
+        if (!g_badge) return;
+        // 短版塞进角标，长版塞进面板
+        g_badge.text = status.length > 6 ? [status substringToIndex:6] : status;
+        if (g_panel) {
+            UILabel *s = (UILabel *)[g_panel viewWithTag:100];
+            if (s) s.text = status;
+        }
+    });
+}
+
++ (void)toast:(NSString *)msg {
+    if (!msg) return;
+    sf_ui(^{
+        UIWindow *w = [UIApplication sharedApplication].keyWindow
+                   ?: [UIApplication sharedApplication].windows.firstObject;
+        if (!w) return;
+
+        CGFloat tw = MIN(320, w.bounds.size.width - 40);
+        UILabel *t = [[UILabel alloc] initWithFrame:
+                      CGRectMake((w.bounds.size.width - tw) / 2, 140, tw, 56)];
+        t.text = msg;
+        t.textAlignment = NSTextAlignmentCenter;
+        t.numberOfLines = 0;
+        t.font = [UIFont boldSystemFontOfSize:14];
+        t.textColor = [UIColor whiteColor];
+        t.backgroundColor = [UIColor colorWithRed:0.8 green:0.15 blue:0.1 alpha:0.94];
+        t.layer.cornerRadius = 12;
+        t.layer.masksToBounds = YES;
+        t.alpha = 0;
+        [w addSubview:t];
+
+        [UIView animateWithDuration:0.2 animations:^{ t.alpha = 1; }
+                         completion:^(__unused BOOL f) {
+            [UIView animateWithDuration:0.3 delay:1.6 options:0 animations:^{
+                t.alpha = 0;
+            } completion:^(__unused BOOL f2) {
+                [t removeFromSuperview];
+            }];
+        }];
+    });
+}
+
+#pragma mark - 交互
+
++ (void)onTap {
+    sf_ui(^{
+        UIWindow *w = [UIApplication sharedApplication].keyWindow
+                   ?: [UIApplication sharedApplication].windows.firstObject;
+        if (!w || !g_badge) return;
+
+        if (g_open && g_panel) {
+            [g_panel removeFromSuperview];
+            g_panel = nil;
+            g_open = NO;
+            return;
+        }
+
+        g_panel = sf_buildPanel(w);
+        // 贴在角标下方，越界则贴上方
+        CGRect f = g_panel.frame;
+        f.origin.x = MAX(8, MIN(w.bounds.size.width - f.size.width - 8, g_badge.frame.origin.x - f.size.width + 64));
+        f.origin.y = CGRectGetMaxY(g_badge.frame) + 8;
+        if (f.origin.y + f.size.height > w.bounds.size.height - 20) {
+            f.origin.y = MAX(20, g_badge.frame.origin.y - f.size.height - 8);
+        }
+        g_panel.frame = f;
+        [w addSubview:g_panel];
+        g_open = YES;
+    });
+}
+
++ (void)onPan:(UIPanGestureRecognizer *)g {
+    sf_ui(^{
+        if (!g_badge) return;
+        CGPoint t = [g translationInView:g_badge.superview];
+        g_badge.center = CGPointMake(g_badge.center.x + t.x, g_badge.center.y + t.y);
+        [g setTranslation:CGPointZero inView:g_badge.superview];
+
+        if (g.state == UIGestureRecognizerStateEnded && g_panel) {
+            // 拖动后把面板收起，避免错位
+            [g_panel removeFromSuperview];
+            g_panel = nil;
+            g_open = NO;
+        }
+    });
+}
+
++ (void)onThreshold:(UISlider *)s {
+    g_thresholdLocal = (NSInteger)lroundf(s.value);
+    sf_setThreshold(g_thresholdLocal);
+    if (g_panel) {
+        UILabel *v = (UILabel *)[g_panel viewWithTag:102];
+        if (v) v.text = [NSString stringWithFormat:@"%ld 秒", (long)g_thresholdLocal];
+    }
+    [self updateStatus:[NSString stringWithFormat:@"阈值 %ld 秒", (long)g_thresholdLocal]];
+}
+
++ (void)onCooldown:(UISlider *)s {
+    g_cooldownLocal = (NSInteger)lroundf(s.value);
+    sf_setCooldown(g_cooldownLocal);
+    if (g_panel) {
+        UILabel *v = (UILabel *)[g_panel viewWithTag:104];
+        if (v) v.text = [NSString stringWithFormat:@"%ld 秒", (long)g_cooldownLocal];
+    }
+}
+
++ (void)onToggle {
+    g_enabledLocal = !g_enabledLocal;
+    sf_setEnabled(g_enabledLocal);
+    if (g_panel) {
+        UIButton *b = (UIButton *)[g_panel.subviews firstObject];
+        for (UIView *v in g_panel.subviews) {
+            if ([v isKindOfClass:[UIButton class]]) { b = (UIButton *)v; break; }
+        }
+        if (b) [b setTitle:(g_enabledLocal ? @"暂停" : @"启动") forState:UIControlStateNormal];
+    }
+    [self updateStatus:(g_enabledLocal ? @"运行中" : @"已暂停")];
+}
+
++ (void)onUnfreeze {
+    sf_unfreeze();
+    [self toast:@"已解冻，继续扫描"];
+    [self onRefresh];
+}
+
++ (void)onRefresh {
+    if (!g_panel) return;
+    UITextView *log = (UITextView *)[g_panel viewWithTag:105];
+    if (log) {
+        log.text = sf_logTail(3000);
+        [log scrollRangeToVisible:NSMakeRange(log.text.length > 1 ? log.text.length - 1 : 0, 1)];
+    }
+    UILabel *s = (UILabel *)[g_panel viewWithTag:100];
+    if (s) {
+        NSString *dump = nil;
+        @try { dump = sf_dumpState(); } @catch (__unused NSException *e) { }
+        s.text = dump.length ? dump : g_status;
+    }
+}
+
+@end

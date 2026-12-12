@@ -1,5 +1,9 @@
+# Makefile - SuperFudai dylib 编译
+# 产物: SuperFudai.dylib (arm64 iOS), 注入抖音用
+# 环境: GitHub Actions macOS runner / 本地 Xcode
+
 PROJ_NAME     = SuperFudai
-SOURCE        = $(PROJ_NAME).m SFOverlay.m
+SOURCE        = $(PROJ_NAME).m
 DYLIB_OUT     = $(PROJ_NAME).dylib
 TEMP_DIR      = .build
 
