@@ -31,6 +31,10 @@
 + (void)install;                          // 挂到 keyWindow，装不上会自动重试
 + (void)updateStatus:(NSString *)status;  // 更新浮标文字
 + (void)toast:(NSString *)msg;            // 顶部闪一下，2 秒消失
++ (void)setEnabledState:(BOOL)on;         // 外部同步开关状态（换房自动恢复用）
++ (void)syncToggleBtn;                    // 刷新开关按钮外观
++ (void)refreshLogOnly;                   // 只刷日志区
++ (void)onExport;                         // 导出日志
 @end
 
 #pragma mark - 类型别名
@@ -125,6 +129,7 @@ static void sf_fireJoin(void);
 static void sf_installHooks(void);
 static void sf_installNetworkTap(void);
 static BOOL sf_replayJoin(void);
+static BOOL sf_haveJoinTemplate(void);
 static void sf_startTimer(void);
 static void sf_stopTimer(void);
 static BOOL sf_is_frozen(void);
@@ -374,7 +379,7 @@ static void sf_fireJoin(void) {
         }
 
         // ── 首选：复刻真实参与请求（零猜测，签名走 App 原样）──
-        if (g_joinTpl) {
+        if (sf_haveJoinTemplate()) {
             g_rounds += 1;
             g_joined = YES;
             g_lastJoinAt = [NSDate date];
@@ -861,6 +866,10 @@ static NSData *sf_encodeBody(NSDictionary *p) {
         [parts addObject:[NSString stringWithFormat:@"%@=%@", ek, ev]];
     }
     return [[parts componentsJoinedByString:@"&"] dataUsingEncoding:NSUTF8StringEncoding];
+}
+
+static BOOL sf_haveJoinTemplate(void) {
+    return g_joinTpl != nil && g_joinTpl.url.length > 0;
 }
 
 static BOOL sf_replayJoin(void) {
