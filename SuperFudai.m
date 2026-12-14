@@ -123,6 +123,8 @@ static void sf_settle(BOOL win, NSString *from);
 static void sf_armNewRound(void);
 static void sf_fireJoin(void);
 static void sf_installHooks(void);
+static void sf_installNetworkTap(void);
+static BOOL sf_replayJoin(void);
 static void sf_startTimer(void);
 static void sf_stopTimer(void);
 static BOOL sf_is_frozen(void);
@@ -208,12 +210,13 @@ static void sf_absorbModel(id obj) {
     NSString *aid = sf_str(obj, @[@"anchorId", @"anchor_id", @"ownerId", @"hostId"]);
 
     __block BOOL changed = NO;
+    __block BOOL roomChanged = NO;
     sf_onMainSync( ^{
         if (lid.length && ![lid isEqualToString:g_lotteryId ?: @""]) {
             g_lotteryId = lid; changed = YES;
         }
         if (rid.length && ![rid isEqualToString:g_roomId ?: @""]) {
-            g_roomId = rid; changed = YES;
+            g_roomId = rid; changed = YES; roomChanged = YES;
         }
         if (aid.length && ![aid isEqualToString:g_anchorId ?: @""]) {
             g_anchorId = aid; changed = YES;
@@ -234,6 +237,16 @@ static void sf_absorbModel(id obj) {
             }
         }
     });
+
+    if (roomChanged) {
+        sf_log(@"[ROOM] 切换直播间 room=%@", g_roomId ?: @"-");
+        sf_armNewRound();                       // 清上一轮 lotteryId / 已参与 / 剩余秒
+        if (!g_enabled) {
+            g_enabled = YES;
+            sf_log(@"[ROOM] 新直播间，自动恢复运行");
+            [SFOverlay setEnabledState:YES];
+        }
+    }
 
     static NSString *lastSig = nil;
     NSString *sig = [NSString stringWithFormat:@"%@|%@|%@",
@@ -360,7 +373,21 @@ static void sf_fireJoin(void) {
             return;
         }
 
-        // 真实参与入口：onLotteryButtonClick（零参按钮 handler，AwemeCore 实测）
+        // ── 首选：复刻真实参与请求（零猜测，签名走 App 原样）──
+        if (g_joinTpl) {
+            g_rounds += 1;
+            g_joined = YES;
+            g_lastJoinAt = [NSDate date];
+            BOOL ok = sf_replayJoin();
+            sf_log(@"第 %ld 轮参与（网络复刻）→ %@",
+                   (long)g_rounds, ok ? @"已发出" : @"失败");
+            [SFOverlay updateStatus:@"参与中·等开奖"];
+            return;
+        }
+
+        // ── 兜底：ObjC 内部接口（旧路径，保留以防复刻不可用）──
+        sf_log(@"[REPLAY] 尚无请求模板，走 ObjC 兜底（建议先手动点一次参加做采集）");
+
         id target = g_model;
         BOOL ok = (target && [target respondsToSelector:@selector(onLotteryButtonClick)]);
 
@@ -368,7 +395,7 @@ static void sf_fireJoin(void) {
             for (NSString *cn in @[@"AWELiveCommercialLotteryComponent",
                                    @"AWELiveCommercialLotteryFloatingView",
                                    @"IESLiveLotteryStore",
-                                   @"IESLiveLotteryFloatingView",
+                                   @"IESLiveLotteryFragment",
                                    @"IESLiveLotteryApi"]) {
                 Class c = NSClassFromString(cn);
                 if (!c) continue;
@@ -388,60 +415,26 @@ static void sf_fireJoin(void) {
         }
 
         if (!ok) {
-            sf_log(@"未找到 onLotteryButtonClick，跳过（target=%@）",
-                   target ? NSStringFromClass([target class]) : @"nil");
+            sf_log(@"未找到参与入口（复刻模板也没有，ObjC 也没有），跳过");
             return;
         }
 
-        // 第一步：开面板。真实流程必须先点浮层，否则按钮 handler 内部状态不齐
-        id opener = target;
-        if (![opener respondsToSelector:@selector(lotteryFloatingViewClicked)]) {
-            Class fc = NSClassFromString(@"AWELiveCommercialLotteryFloatingView");
-            if (fc) {
-                for (NSString *sm in @[@"sharedInstance", @"shared", @"sharedManager"]) {
-                    SEL s = NSSelectorFromString(sm);
-                    if ([fc respondsToSelector:s]) {
-                        id f = ((SF_MsgSend0)objc_msgSend)((id)fc, s);
-                        if (f && [f respondsToSelector:@selector(lotteryFloatingViewClicked)]) {
-                            opener = f; break;
-                        }
-                    }
-                }
-            }
+        g_rounds += 1;
+        g_joined = YES;
+        g_lastJoinAt = [NSDate date];
+        sf_log(@"第 %ld 轮参与（ObjC 兜底）→ %@ onLotteryButtonClick",
+               (long)g_rounds, NSStringFromClass([target class]));
+        @try {
+            ((SF_ImpV0)objc_msgSend)(target, @selector(onLotteryButtonClick));
+            sf_log(@"参与调用已发出");
+            [SFOverlay updateStatus:@"参与中·等开奖"];
+        } @catch (__unused NSException *e) {
+            sf_log(@"参与调用异常 %@", e.reason ?: @"");
+            g_joined = NO;
         }
-
-        void (^doJoin)(void) = ^{
-            if (g_frozen) return;
-            g_rounds += 1;
-            g_joined = YES;
-            g_lastJoinAt = [NSDate date];
-            sf_log(@"第 %ld 轮参与 → %@ onLotteryButtonClick",
-                   (long)g_rounds, NSStringFromClass([target class]));
-            @try {
-                ((SF_ImpV0)objc_msgSend)(target, @selector(onLotteryButtonClick));
-                sf_log(@"参调用已发出");
-                [SFOverlay updateStatus:@"参与中·等开奖"];
-            } @catch (__unused NSException *e) {
-                sf_log(@"参与调用异常 %@", e.reason ?: @"");
-                g_joined = NO;
-            }
-        };
-
-        if (opener && [opener respondsToSelector:@selector(lotteryFloatingViewClicked)]) {
-            @try {
-                ((SF_ImpV0)objc_msgSend)(opener, @selector(lotteryFloatingViewClicked));
-                sf_log(@"① 开面板 → %@", NSStringFromClass([opener class]));
-            } @catch (__unused NSException *e) {
-                sf_log(@"开面板异常 %@", e.reason ?: @"");
-            }
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), doJoin);
-            return;
-        }
-
-        doJoin();
     });
 }
+
 #pragma mark - 选择器表
 
 typedef NS_ENUM(NSInteger, SFKind) {
@@ -697,6 +690,260 @@ static void sf_installHooks(void) {
     for (NSString *s in g_hookLog) sf_log(@"  hook %@", s);
 }
 
+#pragma mark - 网络层抓包
+
+// 不猜内部 API。抓 App 自己发的真实请求，再复刻它。
+// 签名 / token / task_token 全是 App 自己生成的，我们只做重放。
+
+@interface FDCapReq : NSObject
+@property (nonatomic, copy) NSString *method;
+@property (nonatomic, copy) NSString *url;
+@property (nonatomic, copy) NSDictionary *headers;
+@property (nonatomic, copy) NSData *body;
+@property (nonatomic, strong) NSDate *at;
+@property (nonatomic, copy) NSData *resp;
+@property (nonatomic, assign) NSInteger code;
+@end
+@implementation FDCapReq
+@end
+
+static NSMutableArray<FDCapReq *> *g_reqs;
+static FDCapReq *g_joinTpl;              // 被认定为「参与」的请求模板
+static BOOL     g_capturing = YES;       // 是否记录请求
+
+static NSData *sf_bodyOf(NSURLRequest *req) {
+    if (req.HTTPBody) return req.HTTPBody;
+    NSInputStream *st = req.HTTPBodyStream;
+    if (!st) return nil;
+    [st open];
+    NSMutableData *d = [NSMutableData new];
+    uint8_t buf[8192];
+    while (st.hasBytesAvailable) {
+        NSInteger n = [st read:buf maxLength:sizeof(buf)];
+        if (n <= 0) break;
+        [d appendBytes:buf length:(NSUInteger)n];
+    }
+    [st close];
+    return d.length ? d : nil;
+}
+
+// URL 命中参与语义才记录/认定
+static BOOL sf_urlLooksJoin(NSString *url) {
+    if (!url.length) return NO;
+    NSString *u = url.lowercaseString;
+    static const char *kws[] = {
+        "join", "apply", "participat", "receive", "grab", "fudai",
+        "lottery", "luckybag", "lucky", "benefit", "award"
+    };
+    for (size_t i = 0; i < sizeof(kws)/sizeof(kws[0]); i++) {
+        if (strstr(u.UTF8String, kws[i])) return YES;
+    }
+    return NO;
+}
+
+// 强参与语义（比上面更窄，用于挑模板）
+static BOOL sf_urlIsJoinAction(NSString *url) {
+    if (!url.length) return NO;
+    NSString *u = url.lowercaseString;
+    static const char *kws[] = {
+        "join", "apply", "participat", "grab", "receive", "checkin", "collect"
+    };
+    for (size_t i = 0; i < sizeof(kws)/sizeof(kws[0]); i++) {
+        if (strstr(u.UTF8String, kws[i])) return YES;
+    }
+    return NO;
+}
+
+static void sf_netRecord(FDCapReq *rec) {
+    if (!g_capturing || !rec) return;
+    @synchronized (g_reqs ?: (g_reqs = [NSMutableArray new])) {
+        [g_reqs addObject:rec];
+        if (g_reqs.count > 300) [g_reqs removeObjectAtIndex:0];
+    }
+    BOOL strong = sf_urlIsJoinAction(rec.url);
+    NSString *bodyStr = rec.body.length
+        ? [[NSString alloc] initWithData:rec.body encoding:NSUTF8StringEncoding] ?: @"<binary>"
+        : @"-";
+    if (bodyStr.length > 400) bodyStr = [[bodyStr substringToIndex:400] stringByAppendingString:@"…"];
+
+    sf_log(@"[NET] %lu %@ %@ -> %ld | body=%@",
+           (unsigned long)g_reqs.count, rec.method, rec.url, (long)rec.code, bodyStr);
+    if (strong) {
+        g_joinTpl = rec;
+        sf_log(@"[NET] ★ 捕获参与请求模板，可用于复刻");
+    }
+}
+
+#pragma mark - NSURLSession 钩子
+
+@interface NSURLSession (SFNet)
+@end
+
+@implementation NSURLSession (SFNet)
+
+- (NSURLSessionDataTask *)sf_dataTaskWithRequest:(NSURLRequest *)request
+                              completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))handler
+{
+    NSString *url = request.URL.absoluteString;
+    if (!g_capturing || !sf_urlLooksJoin(url)) {
+        return [self sf_dataTaskWithRequest:request completionHandler:handler];
+    }
+
+    FDCapReq *rec = [FDCapReq new];
+    rec.method  = request.HTTPMethod;
+    rec.url     = url;
+    rec.headers = request.allHTTPHeaderFields;
+    rec.body    = sf_bodyOf(request);
+    rec.at      = [NSDate date];
+
+    void (^wrap)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *r, NSError *e) {
+        if ([r isKindOfClass:[NSHTTPURLResponse class]]) {
+            rec.code = ((NSHTTPURLResponse *)r).statusCode;
+        }
+        rec.resp = d;
+        sf_netRecord(rec);
+        if (handler) handler(d, r, e);
+    };
+    return [self sf_dataTaskWithRequest:request completionHandler:wrap];
+}
+
+@end
+
+
+#pragma mark - 复刻引擎
+
+// 用捕获的模板重放参与请求。body 里的 lotteryId/room_id 自动替换为当前值。
+static NSMutableDictionary *sf_bodyParams(NSData *body) {
+    NSMutableDictionary *out = [NSMutableDictionary new];
+    if (!body.length) return out;
+    NSString *s = [[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding];
+    if (!s.length) return out;
+    // JSON?
+    NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding];
+    id j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+    if ([j isKindOfClass:[NSDictionary class]]) {
+        for (NSString *k in j) {
+            id v = j[k];
+            if ([v isKindOfClass:[NSString class]] || [v isKindOfClass:[NSNumber class]]) {
+                out[k] = [v description];
+            }
+        }
+        out[@"__format"] = @"json";
+        return out;
+    }
+    // form-urlencoded
+    for (NSString *pair in [s componentsSeparatedByString:@"&"]) {
+        NSRange r = [pair rangeOfString:@"="];
+        if (r.location == NSNotFound) continue;
+        NSString *k = [[pair substringToIndex:r.location] stringByRemovingPercentEncoding] ?: @"";
+        NSString *v = [[pair substringFromIndex:r.location + 1] stringByRemovingPercentEncoding] ?: @"";
+        if (k.length) out[k] = v;
+    }
+    out[@"__format"] = @"form";
+    return out;
+}
+
+static NSData *sf_encodeBody(NSDictionary *p) {
+    NSString *fmt = p[@"__format"] ?: @"form";
+    if ([fmt isEqualToString:@"json"]) {
+        NSMutableDictionary *j = [p mutableCopy];
+        [j removeObjectForKey:@"__format"];
+        return [NSJSONSerialization dataWithJSONObject:j options:0 error:nil];
+    }
+    NSMutableArray *parts = [NSMutableArray new];
+    for (NSString *k in p) {
+        if ([k isEqualToString:@"__format"]) continue;
+        NSString *v = [p[k] description] ?: @"";
+        NSString *ek = [k stringByAddingPercentEncodingWithAllowedCharacters:
+                        [NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"]];
+        NSString *ev = [v stringByAddingPercentEncodingWithAllowedCharacters:
+                        [NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"]];
+        [parts addObject:[NSString stringWithFormat:@"%@=%@", ek, ev]];
+    }
+    return [[parts componentsJoinedByString:@"&"] dataUsingEncoding:NSUTF8StringEncoding];
+}
+
+static BOOL sf_replayJoin(void) {
+    FDCapReq *t = g_joinTpl;
+    if (!t || !t.url.length) {
+        sf_log(@"[REPLAY] 无参与请求模板，无法复刻（先手动点一次参加）");
+        return NO;
+    }
+
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:t.url]];
+    req.HTTPMethod = t.method.length ? t.method : @"POST";
+    req.timeoutInterval = 15;
+
+    for (NSString *k in t.headers) {
+        if ([k.lowercaseString isEqualToString:@"content-length"]) continue;
+        [req setValue:t.headers[k] forHTTPHeaderField:k];
+    }
+
+    // body 参数替换：lotteryId / room_id / anchor 等换成当前值
+    NSMutableDictionary *p = sf_bodyParams(t.body);
+    if (p.count > 1) {
+        if (g_lotteryId.length) {
+            for (NSString *k in @[@"lotteryId", @"lottery_id", @"lotteryID", @"id", @"idStr", @"activityId"]) {
+                if (p[k]) p[k] = g_lotteryId;
+            }
+        }
+        if (g_roomId.length) {
+            for (NSString *k in @[@"roomId", @"room_id", @"roomID"]) {
+                if (p[k]) p[k] = g_roomId;
+            }
+        }
+        if (g_anchorId.length) {
+            for (NSString *k in @[@"anchorId", @"anchor_id", @"ownerId", @"hostId"]) {
+                if (p[k]) p[k] = g_anchorId;
+            }
+        }
+        req.HTTPBody = sf_encodeBody(p);
+    } else if (t.body.length) {
+        req.HTTPBody = t.body;
+    }
+
+    NSString *bodyStr = req.HTTPBody.length
+        ? [[NSString alloc] initWithData:req.HTTPBody encoding:NSUTF8StringEncoding] ?: @"<binary>"
+        : @"-";
+    if (bodyStr.length > 300) bodyStr = [[bodyStr substringToIndex:300] stringByAppendingString:@"…"];
+    sf_log(@"[REPLAY] 复刻参与 → %@ %@ | body=%@", req.HTTPMethod, t.url, bodyStr);
+
+    // 复刻本身会被抓包钩子再次记录，属正常
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession]
+        dataTaskWithRequest:req
+          completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+              NSInteger code = 0;
+              if ([r isKindOfClass:[NSHTTPURLResponse class]]) code = ((NSHTTPURLResponse *)r).statusCode;
+              NSString *resp = d.length ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : @"";
+              if (resp.length > 300) resp = [[resp substringToIndex:300] stringByAppendingString:@"…"];
+              if (e) {
+                  sf_log(@"[REPLAY] 失败 error=%@", e.localizedDescription);
+              } else {
+                  sf_log(@"[REPLAY] 返回 %ld | %@", (long)code, resp ?: @"");
+              }
+          }];
+    [task resume];
+    return YES;
+}
+
+// 安装网络钩子
+static void sf_installNetworkTap(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_reqs = [NSMutableArray new];
+        Method m = class_getInstanceMethod([NSURLSession class],
+                    @selector(dataTaskWithRequest:completionHandler:));
+        Method w = class_getInstanceMethod([NSURLSession class],
+                    @selector(sf_dataTaskWithRequest:completionHandler:));
+        if (m && w) {
+            method_exchangeImplementations(m, w);
+            sf_log(@"[NET] 网络抓包已安装");
+        } else {
+            sf_log(@"[NET] 网络钩子安装失败");
+        }
+    });
+}
+
 #pragma mark - 调度器
 
 static void sf_onTick(void) {
@@ -814,6 +1061,7 @@ static void sf_boot(void) {
     if (!g_enabled) { sf_log(@"开关关闭，退出"); return; }
 
     sf_installHooks();
+    sf_installNetworkTap();
     sf_startTimer();
     sf_log(@"就绪。进直播间开一个超级福袋，看 SF.log");
     [SFOverlay install];
@@ -883,6 +1131,7 @@ NSString *sf_dumpState(void) {
 static UILabel   *g_badge;     // 角标
 static UIView    *g_panel;     // 展开面板
 static BOOL       g_open = NO;
+static NSTimer   *g_logTimer = nil;
 static NSString  *g_status = @"待机";
 static NSInteger  g_thresholdLocal = 60;
 static NSInteger  g_cooldownLocal  = 15;
@@ -1129,8 +1378,8 @@ static UIView *sf_buildPanel(UIWindow *w) {
     b2.frame = CGRectMake(18 + bw + 8, y, bw, 38);
     [p addSubview:b2];
 
-    UIButton *b3 = mkBtn2(@"刷新", SFColGray(), SFColText(),
-                          @selector(onRefresh), 202);
+    UIButton *b3 = mkBtn2(@"导出", SFColGray(), SFColText(),
+                          @selector(onExport), 202);
     b3.frame = CGRectMake(18 + 2 * (bw + 8), y, bw, 38);
     [p addSubview:b3];
     y += 50;
@@ -1275,6 +1524,15 @@ static UIView *sf_buildPanel(UIWindow *w) {
         g_panel.frame = f;
         [w addSubview:g_panel];
         g_open = YES;
+
+        [g_logTimer invalidate];
+        g_logTimer = [NSTimer scheduledTimerWithTimeInterval:2.0
+                                                      target:self
+                                                    selector:@selector(refreshLogOnly)
+                                                    userInfo:nil
+                                                     repeats:YES];
+        [[NSRunLoop mainRunLoop] addTimer:g_logTimer forMode:NSRunLoopCommonModes];
+        [self refreshLogOnly];
     });
 }
 
@@ -1313,20 +1571,33 @@ static UIView *sf_buildPanel(UIWindow *w) {
     }
 }
 
++ (void)syncToggleBtn {
+    UIButton *b = (UIButton *)[g_panel viewWithTag:200];
+    if (!b) return;
+    [b setTitle:(g_enabledLocal ? @"暂停" : @"启动") forState:UIControlStateNormal];
+    b.backgroundColor = g_enabledLocal ? SFColAccent() : SFColGray();
+}
+
+// 外部（换房自动恢复）同步开关状态
++ (void)setEnabledState:(BOOL)on {
+    sf_ui(^{
+        g_enabledLocal = on;
+        [self syncToggleBtn];
+        [self updateStatus:(on ? @"运行中" : @"已暂停")];
+    });
+}
+
 + (void)onToggle {
     g_enabledLocal = !g_enabledLocal;
     sf_setEnabled(g_enabledLocal);
-    UIButton *b = (UIButton *)[g_panel viewWithTag:200];
-    if (b) {
-        [b setTitle:(g_enabledLocal ? @"暂停" : @"启动") forState:UIControlStateNormal];
-        b.backgroundColor = g_enabledLocal ? SFColAccent() : SFColGray();
-    }
+    [self syncToggleBtn];
     [self updateStatus:(g_enabledLocal ? @"运行中" : @"已暂停")];
 }
 
 + (void)onClose {
     sf_log(@"[UI] 关闭被点击");
     sf_ui(^{
+        [g_logTimer invalidate]; g_logTimer = nil;
         [g_panel removeFromSuperview];
         g_panel = nil;
         g_open = NO;
@@ -1339,20 +1610,53 @@ static UIView *sf_buildPanel(UIWindow *w) {
     [self onRefresh];
 }
 
++ (void)refreshLogOnly {
+    UITextView *log = (UITextView *)[g_panel viewWithTag:105];
+    if (!log) return;
+    log.text = sf_logTail(4000);
+    if (log.text.length > 1) {
+        [log scrollRangeToVisible:NSMakeRange(log.text.length - 1, 1)];
+    }
+}
+
 + (void)onRefresh {
     sf_log(@"[UI] 刷新被点击");
     if (!g_panel) return;
-    UITextView *log = (UITextView *)[g_panel viewWithTag:105];
-    if (log) {
-        log.text = sf_logTail(3000);
-        [log scrollRangeToVisible:NSMakeRange(log.text.length > 1 ? log.text.length - 1 : 0, 1)];
-    }
+    [self refreshLogOnly];
     UILabel *s = (UILabel *)[g_panel viewWithTag:100];
     if (s) {
         NSString *dump = nil;
         @try { dump = sf_dumpState(); } @catch (__unused NSException *e) { }
         s.text = dump.length ? dump : g_status;
     }
+}
+
+// 导出：整份日志进剪贴板 + 系统分享面板
++ (void)onExport {
+    sf_log(@"[UI] 导出被点击");
+    NSString *p = sf_docPath(@"SF.log");
+    NSString *full = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
+    if (!full.length) {
+        [self toast:@"日志为空或不存在"];
+        return;
+    }
+    [UIPasteboard generalPasteboard].string = full;
+    sf_log(@"[UI] 已复制 %lu 字符到剪贴板", (unsigned long)full.length);
+
+    NSURL *url = [NSURL fileURLWithPath:p];
+    if (!url) { [self toast:@"已复制到剪贴板"]; return; }
+
+    UIActivityViewController *av =
+        [[UIActivityViewController alloc] initWithActivityItems:@[url, full]
+                                          applicationActivities:nil];
+    UIViewController *vc = SFKeyWindow().rootViewController;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    if (av.popoverPresentationController) {
+        av.popoverPresentationController.sourceView = g_panel ?: SFKeyWindow();
+        av.popoverPresentationController.sourceRect =
+            CGRectMake(CGRectGetMidX((g_panel ?: SFKeyWindow()).bounds), 40, 1, 1);
+    }
+    [vc presentViewController:av animated:YES completion:nil];
 }
 
 @end
