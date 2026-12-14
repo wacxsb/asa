@@ -130,6 +130,9 @@ static void sf_installHooks(void);
 static void sf_installNetworkTap(void);
 static BOOL sf_replayJoin(void);
 static BOOL sf_haveJoinTemplate(void);
+static BOOL sf_tapView(UIView *v);
+static BOOL sf_tryUIClick(void);
+static void sf_collect(UIView *root, NSMutableArray *out, Class cls);
 static void sf_startTimer(void);
 static void sf_stopTimer(void);
 static BOOL sf_is_frozen(void);
@@ -378,7 +381,17 @@ static void sf_fireJoin(void) {
             return;
         }
 
-        // ── 首选：复刻真实参与请求（零猜测，签名走 App 原样）──
+        // ── 首选：UI 识别 + 模拟点击（看得见效果）──
+        if (sf_tryUIClick()) {
+            g_rounds += 1;
+            g_joined = YES;
+            g_lastJoinAt = [NSDate date];
+            sf_log(@"第 %ld 轮参与（UI 点击）", (long)g_rounds);
+            [SFOverlay updateStatus:@"已触发点击"];
+            return;
+        }
+
+        // ── 次选：复刻真实参与请求 ──
         if (sf_haveJoinTemplate()) {
             g_rounds += 1;
             g_joined = YES;
@@ -781,87 +794,336 @@ static void sf_netRecord(FDCapReq *rec) {
     }
 }
 
-#pragma mark - NSURLSession 钩子
+#pragma mark - UI 识别 + 模拟点击
 
-@interface NSURLSession (SFNet)
-@end
-
-@implementation NSURLSession (SFNet)
-
-- (NSURLSessionDataTask *)sf_dataTaskWithRequest:(NSURLRequest *)request
-                              completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))handler
-{
-    NSString *url = request.URL.absoluteString;
-    if (!g_capturing || !sf_urlLooksJoin(url)) {
-        return [self sf_dataTaskWithRequest:request completionHandler:handler];
-    }
-
-    FDCapReq *rec = [FDCapReq new];
-    rec.method  = request.HTTPMethod;
-    rec.url     = url;
-    rec.headers = request.allHTTPHeaderFields;
-    rec.body    = sf_bodyOf(request);
-    rec.at      = [NSDate date];
-
-    void (^wrap)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *r, NSError *e) {
-        if ([r isKindOfClass:[NSHTTPURLResponse class]]) {
-            rec.code = ((NSHTTPURLResponse *)r).statusCode;
+// 扫视图树，找文字命中关键词的元素（UILabel.text + accessibilityLabel 都查）
+static UIView *sf_scanText(UIView *root, NSArray<NSString *> *keys) {
+    if (!root) return nil;
+    NSString *t = nil;
+    if ([root isKindOfClass:[UILabel class]]) t = ((UILabel *)root).text;
+    if (!t.length) t = root.accessibilityLabel;
+    if (t.length) {
+        for (NSString *k in keys) {
+            if ([t rangeOfString:k].location != NSNotFound) return root;
         }
-        rec.resp = d;
-        sf_netRecord(rec);
-        if (handler) handler(d, r, e);
-    };
-    return [self sf_dataTaskWithRequest:request completionHandler:wrap];
+    }
+    for (UIView *s in root.subviews) {
+        UIView *hit = sf_scanText(s, keys);
+        if (hit) return hit;
+    }
+    return nil;
 }
 
-@end
+// 向上找可点击的祖先（UIControl 优先）
+static UIView *sf_clickTarget(UIView *v) {
+    for (UIView *cur = v; cur; cur = cur.superview) {
+        if ([cur isKindOfClass:[UIControl class]]) return cur;
+        if (cur.gestureRecognizers.count) return cur;
+    }
+    return v;
+}
 
+// 模拟点击：UIControl → 手势 target/action → 兄弟 UIButton
+static BOOL sf_tapView(UIView *v) {
+    if (!v) return NO;
 
+    // 1. UIControl
+    UIView *tgt = sf_clickTarget(v);
+    if ([tgt isKindOfClass:[UIControl class]]) {
+        [(UIControl *)tgt sendActionsForControlEvents:UIControlEventTouchUpInside];
+        sf_log(@"[UI] 点击(UIControl) → %@", NSStringFromClass([tgt class]));
+        return YES;
+    }
 
-#pragma mark - NSURLSessionTask 钩子（覆盖所有 task 创建方式）
-
-// dataTaskWithRequest:completionHandler: 只是创建方式之一。
-// 不管走哪个变体，最终都要 resume —— 在这里抓最全。
-@interface NSURLSessionTask (SFNet)
-@end
-
-@implementation NSURLSessionTask (SFNet)
-
-- (void)sf_resume {
-    if (g_capturing) {
-        NSURLRequest *req = self.originalRequest ?: self.currentRequest;
-        NSString *url = req.URL.absoluteString ?: @"";
-        @synchronized ([NSURLSession class]) {
-            g_reqTotal++;
-            if (url.length && sf_urlLooksJoin(url)) {
-                g_reqMatched++;
-                if (sf_urlIsJoinAction(url)) {
-                    FDCapReq *rec = [FDCapReq new];
-                    rec.method  = req.HTTPMethod;
-                    rec.url     = url;
-                    rec.headers = req.allHTTPHeaderFields;
-                    rec.body    = sf_bodyOf(req);
-                    rec.at      = [NSDate date];
-                    if (!g_joinTpl || [url isEqualToString:g_joinTpl.url] || !g_joinTpl.url.length) {
-                        g_joinTpl = rec;
-                        sf_log(@"[NET] ★ 捕获参与请求模板 → %@", url);
-                    }
+    // 2. 手势 target/action（KVC 取私有 _targets）
+    for (UIView *cur = v; cur; cur = cur.superview) {
+        for (UIGestureRecognizer *gr in cur.gestureRecognizers) {
+            if (!gr.enabled) continue;
+            NSArray *tgs = nil;
+            @try { tgs = [gr valueForKey:@"targets"]; } @catch (__unused NSException *e) { }
+            for (id tg in tgs) {
+                id target = nil; SEL sel = NULL;
+                @try { target = [tg valueForKey:@"target"]; } @catch (__unused NSException *e) { }
+                @try {
+                    id a = [tg valueForKey:@"action"];
+                    if ([a isKindOfClass:[NSValue class]]) sel = [a pointerValue];
+                    else if ([a isKindOfClass:[NSString class]]) sel = NSSelectorFromString(a);
+                } @catch (__unused NSException *e) { }
+                if (target && sel && [target respondsToSelector:sel]) {
+                    ((void (*)(id, SEL, id))objc_msgSend)(target, sel, gr);
+                    sf_log(@"[UI] 点击(手势) → %@ %@", NSStringFromClass([target class]), NSStringFromSelector(sel));
+                    return YES;
                 }
             }
-            if (g_reqTotal == 1 || g_reqTotal == 5 || g_reqTotal == 20 ||
-                g_reqTotal == 50 || g_reqTotal == 100 || g_reqTotal == 200 ||
-                g_reqTotal % 500 == 0) {
-                sf_log(@"[NET] 会话活动 total=%lu matched=%lu tpl=%@",
-                       (unsigned long)g_reqTotal, (unsigned long)g_reqMatched,
-                       g_joinTpl ? @"有" : @"无");
-            }
         }
     }
-    [self sf_resume];
+
+    // 3. 同级/祖先里的 UIButton
+    UIView *scope = v.superview ?: v;
+    NSMutableArray *btns = [NSMutableArray new];
+    sf_collect(scope, btns, [UIButton class]);
+    for (UIButton *b in btns) {
+        if (!b.hidden && b.enabled && b.alpha > 0.1) {
+            [b sendActionsForControlEvents:UIControlEventTouchUpInside];
+            sf_log(@"[UI] 点击(邻近按钮) → %@", b.currentTitle ?: @"");
+            return YES;
+        }
+    }
+
+    sf_log(@"[UI] 找不到可点击入口 class=%@", NSStringFromClass([v class]));
+    return NO;
 }
 
-@end
+// 收集子树里所有指定类
+static void sf_collect(UIView *root, NSMutableArray *out, Class cls) {
+    if (!root) return;
+    if ([root isKindOfClass:cls]) [out addObject:root];
+    for (UIView *s in root.subviews) sf_collect(s, out, cls);
+}
 
+// 捞一遍当前界面文字（诊断用）
+static NSString *sf_windowTextDump(UIWindow *w) {
+    NSMutableArray *labels = [NSMutableArray new];
+    sf_collect(w, labels, [UILabel class]);
+    NSMutableString *m = [NSMutableString new];
+    for (UILabel *l in labels) {
+        if (l.text.length && !l.hidden && l.alpha > 0.1) {
+            [m appendFormat:@"%@ | ", l.text];
+            if (m.length > 600) break;
+        }
+    }
+    return m.length ? m : @"(无可读文字)";
+}
+
+
+// 主流程：识别左上角福袋入口 → 点开 → 点参与
+static BOOL sf_tryUIClick(void) {
+    UIWindow *w = SFKeyWindow();
+    if (!w) return NO;
+
+    // 1. 找福袋入口
+    UIView *badge = sf_scanText(w, @[@"福袋免费抽", @"福袋", @"免费抽", @"抽福袋", @"幸运抽"]);
+    if (!badge) {
+        sf_log(@"[UI] 未识别到福袋入口");
+        return NO;
+    }
+    CGRect f = [badge.superview convertRect:badge.frame toView:nil];
+    sf_log(@"[UI] 识别福袋入口 class=%@ text=%@ frame=(%.0f,%.0f,%.0f,%.0f)",
+           NSStringFromClass([badge class]),
+           [badge isKindOfClass:[UILabel class]] ? ((UILabel *)badge).text : (badge.accessibilityLabel ?: @"-"),
+           f.origin.x, f.origin.y, f.size.width, f.size.height);
+
+    // 2. 点开面板
+    if (!sf_tapView(badge)) return NO;
+
+    // 3. 等面板起来
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (g_frozen) return;
+
+        // 4. 找参与按钮
+        NSArray *joinKeys = @[@"参与", @"抢福袋", @"立即参与", @"参与抽奖", @"点击参与", @"马上参与"];
+        UIView *btn = sf_scanText(SFKeyWindow(), joinKeys);
+        if (btn) {
+            CGRect bf = [btn.superview convertRect:btn.frame toView:nil];
+            sf_log(@"[UI] 识别参与按钮 class=%@ text=%@ frame=(%.0f,%.0f,%.0f,%.0f)",
+                   NSStringFromClass([btn class]),
+                   [btn isKindOfClass:[UILabel class]] ? ((UILabel *)btn).text : (btn.accessibilityLabel ?: @"-"),
+                   bf.origin.x, bf.origin.y, bf.size.width, bf.size.height);
+            if (sf_tapView(btn)) {
+                sf_log(@"[UI] 已点击参与");
+                [SFOverlay updateStatus:@"已点击参与"];
+                return;
+            }
+        }
+
+        // 5. 没找到参与按钮 —— 把面板文字全打出来做诊断
+        sf_log(@"[UI] 面板上未找到参与按钮，当前界面文字：%@", sf_windowTextDump(SFKeyWindow()));
+    });
+    return YES;
+}
+
+#pragma mark - task 请求捕获
+
+// 不管 task 用哪个变体创建，最终都要 resume。在这里抓最全。
+static void sf_onTaskResume(id task) {
+    if (!g_capturing || !task) return;
+    NSURLRequest *req = nil;
+    if ([task isKindOfClass:[NSURLSessionTask class]]) {
+        NSURLSessionTask *t = (NSURLSessionTask *)task;
+        req = t.originalRequest ?: t.currentRequest;
+    }
+    if (![req isKindOfClass:[NSURLRequest class]]) return;
+
+    NSString *url = req.URL.absoluteString ?: @"";
+    @synchronized ([NSURLSession class]) {
+        g_reqTotal++;
+        if (url.length && sf_urlLooksJoin(url)) {
+            g_reqMatched++;
+            if (sf_urlIsJoinAction(url)) {
+                FDCapReq *rec = [FDCapReq new];
+                rec.method  = req.HTTPMethod;
+                rec.url     = url;
+                rec.headers = req.allHTTPHeaderFields;
+                rec.body    = sf_bodyOf(req);
+                rec.at      = [NSDate date];
+                g_joinTpl = rec;
+                sf_log(@"[NET] ★ 捕获参与请求模板 → %@", url);
+            }
+        }
+        if (g_reqTotal == 1 || g_reqTotal == 5 || g_reqTotal == 20 ||
+            g_reqTotal == 50 || g_reqTotal == 100 || g_reqTotal == 200 ||
+            g_reqTotal % 500 == 0) {
+            sf_log(@"[NET] 会话活动 total=%lu matched=%lu tpl=%@",
+                   (unsigned long)g_reqTotal, (unsigned long)g_reqMatched,
+                   g_joinTpl ? @"有" : @"无");
+        }
+    }
+}
+
+#pragma mark - 子类全覆盖挂钩
+
+// 钩父类抓不到子类 override —— 和之前 ObjC 方法漏钩是同一个坑。
+// 枚举 NSURLSessionTask 的所有子类，谁自己定义了 resume 就钩谁。
+// 用 block + method_setImplementation，不用 exchange，避免污染共享条目。
+static NSUInteger sf_hookTaskResumeEverywhere(void) {
+    NSMutableArray *targets = [NSMutableArray new];
+    unsigned int count = 0;
+    Class *classes = objc_copyClassList(&count);
+    Class base = [NSURLSessionTask class];
+
+    for (unsigned int i = 0; i < count; i++) {
+        Class c = classes[i];
+        BOOL isTask = NO;
+        for (Class p = c; p; p = class_getSuperclass(p)) {
+            if (p == base) { isTask = YES; break; }
+        }
+        if (!isTask) continue;
+
+        // 只钩「自己定义了 resume」的类 —— 钩继承来的方法会改到父类
+        unsigned int mc = 0;
+        Method *ms = class_copyMethodList(c, &mc);
+        for (unsigned int j = 0; j < mc; j++) {
+            if (sel_isEqual(method_getName(ms[j]), @selector(resume))) {
+                [targets addObject:c];
+                break;
+            }
+        }
+        if (ms) free(ms);
+    }
+    free(classes);
+
+    NSUInteger hooked = 0;
+    for (Class c in targets) {
+        Method rm = class_getInstanceMethod(c, @selector(resume));
+        if (!rm) continue;
+        IMP orig = method_getImplementation(rm);
+        SEL sel = @selector(resume);
+        IMP newImp = imp_implementationWithBlock(^(id self) {
+            sf_onTaskResume(self);
+            if (orig) ((void (*)(id, SEL))orig)(self, sel);
+        });
+        method_setImplementation(rm, newImp);
+        hooked++;
+        sf_log(@"[NET] hooked resume on %s", class_getName(c));
+    }
+    return hooked;
+}
+
+// NSURLSession 的 dataTask 变体也全类钩，用于记录返回体
+static void sf_onDataTask(NSURLRequest *req, NSData *resp, NSInteger code) {
+    if (!g_capturing || !req) return;
+    NSString *url = req.URL.absoluteString ?: @"";
+    if (!sf_urlLooksJoin(url)) return;
+
+    FDCapReq *rec = [FDCapReq new];
+    rec.method  = req.HTTPMethod;
+    rec.url     = url;
+    rec.headers = req.allHTTPHeaderFields;
+    rec.body    = sf_bodyOf(req);
+    rec.at      = [NSDate date];
+    rec.resp    = resp;
+    rec.code    = code;
+
+    NSString *bodyStr = rec.body.length
+        ? [[NSString alloc] initWithData:rec.body encoding:NSUTF8StringEncoding] ?: @"<binary>"
+        : @"-";
+    if (bodyStr.length > 400) bodyStr = [[bodyStr substringToIndex:400] stringByAppendingString:@"…"];
+    NSString *respStr = resp.length
+        ? [[NSString alloc] initWithData:resp encoding:NSUTF8StringEncoding] ?: @"<binary>"
+        : @"-";
+    if (respStr.length > 300) respStr = [[respStr substringToIndex:300] stringByAppendingString:@"…"];
+
+    sf_log(@"[NET] %@ %@ -> %ld | body=%@ | resp=%@",
+           rec.method, url, (long)code, bodyStr, respStr);
+    if (sf_urlIsJoinAction(url)) {
+        g_joinTpl = rec;
+        sf_log(@"[NET] ★ 捕获参与请求模板 → %@", url);
+    }
+}
+
+static NSUInteger sf_hookDataTaskEverywhere(void) {
+    NSMutableArray *targets = [NSMutableArray new];
+    unsigned int count = 0;
+    Class *classes = objc_copyClassList(&count);
+    Class base = [NSURLSession class];
+    SEL sel = @selector(dataTaskWithRequest:completionHandler:);
+
+    for (unsigned int i = 0; i < count; i++) {
+        Class c = classes[i];
+        BOOL isSess = NO;
+        for (Class p = c; p; p = class_getSuperclass(p)) {
+            if (p == base) { isSess = YES; break; }
+        }
+        if (!isSess) continue;
+        unsigned int mc = 0;
+        Method *ms = class_copyMethodList(c, &mc);
+        for (unsigned int j = 0; j < mc; j++) {
+            if (sel_isEqual(method_getName(ms[j]), sel)) {
+                [targets addObject:c];
+                break;
+            }
+        }
+        if (ms) free(ms);
+    }
+    free(classes);
+
+    typedef NSURLSessionDataTask *(*Fn)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *));
+    NSUInteger hooked = 0;
+    for (Class c in targets) {
+        Method m = class_getInstanceMethod(c, sel);
+        if (!m) continue;
+        IMP orig = method_getImplementation(m);
+        IMP newImp = imp_implementationWithBlock(^NSURLSessionDataTask *(id self, NSURLRequest *req,
+                                                  void (^h)(NSData *, NSURLResponse *, NSError *)) {
+            void (^wrap)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *r, NSError *e) {
+                NSInteger code = 0;
+                if ([r isKindOfClass:[NSHTTPURLResponse class]]) code = ((NSHTTPURLResponse *)r).statusCode;
+                sf_onDataTask(req, d, code);
+                if (h) h(d, r, e);
+            };
+            return ((Fn)orig)(self, sel, req, wrap);
+        });
+        method_setImplementation(m, newImp);
+        hooked++;
+        sf_log(@"[NET] hooked dataTask on %s", class_getName(c));
+    }
+    return hooked;
+}
+
+static void sf_installNetworkTap(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_reqs = [NSMutableArray new];
+        NSUInteger n1 = sf_hookTaskResumeEverywhere();
+        NSUInteger n2 = sf_hookDataTaskEverywhere();
+        sf_log(@"[NET] 网络抓包已安装 resume=%lu dataTask=%lu",
+               (unsigned long)n1, (unsigned long)n2);
+        if (n1 == 0 && n2 == 0) {
+            sf_log(@"[NET] 未找到任何可钩的 task/session 方法 —— 可能不是 NSURLSession 栈");
+        }
+    });
+}
 
 #pragma mark - 复刻引擎
 
@@ -981,33 +1243,6 @@ static BOOL sf_replayJoin(void) {
           }];
     [task resume];
     return YES;
-}
-
-// 安装网络钩子
-static void sf_installNetworkTap(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        g_reqs = [NSMutableArray new];
-        Method m = class_getInstanceMethod([NSURLSession class],
-                    @selector(dataTaskWithRequest:completionHandler:));
-        Method w = class_getInstanceMethod([NSURLSession class],
-                    @selector(sf_dataTaskWithRequest:completionHandler:));
-        if (m && w) {
-            method_exchangeImplementations(m, w);
-            sf_log(@"[NET] dataTask 钩子已安装");
-        } else {
-            sf_log(@"[NET] dataTask 钩子安装失败");
-        }
-
-        Method rm = class_getInstanceMethod([NSURLSessionTask class], @selector(resume));
-        Method rw = class_getInstanceMethod([NSURLSessionTask class], @selector(sf_resume));
-        if (rm && rw) {
-            method_exchangeImplementations(rm, rw);
-            sf_log(@"[NET] NSURLSessionTask resume 钩子已安装（覆盖全部 task）");
-        } else {
-            sf_log(@"[NET] resume 钩子安装失败");
-        }
-    });
 }
 
 #pragma mark - 调度器
