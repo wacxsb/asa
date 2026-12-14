@@ -44,8 +44,8 @@ typedef void (*SF_ImpV1I)(id, SEL, int);
 
 #pragma mark - 配置
 
-static NSInteger g_threshold   = 5;
-static NSInteger g_cooldown    = 3;
+static NSInteger g_threshold   = 60;   // 剩余 <= N 秒参与，默认 1 分钟
+static NSInteger g_cooldown    = 15;  // 两次参与最小间隔，默认 15 秒
 static NSInteger g_maxRounds   = 0;
 static BOOL      g_retryOnLose = YES;
 static BOOL      g_freezeOnWin = YES;
@@ -671,19 +671,48 @@ static void sf_onTick(void) {
     });
 
     // 主动问 getCurrentLotteryRemainTime（真实 getter）
+    // g_model 只有 setter 触发才有；setter 不走这条路时用单例兜底
     if (remain < 0) {
-        id probe = g_model;
         SEL rs = NSSelectorFromString(@"getCurrentLotteryRemainTime");
-        if (probe && [probe respondsToSelector:rs]) {
+        NSMutableArray *probes = [NSMutableArray new];
+        if (g_model) [probes addObject:g_model];
+
+        for (NSString *cn in @[@"AWELiveCommercialLotteryComponent",
+                               @"AWELiveCommercialLotteryFloatingView",
+                               @"IESLiveLotteryStore",
+                               @"IESLiveLotteryFragment",
+                               @"IESLiveLotteryApi"]) {
+            Class c = NSClassFromString(cn);
+            if (!c) continue;
+            for (NSString *sm in @[@"sharedInstance", @"shared", @"sharedManager",
+                                   @"manager", @"currentLottery", @"lotteryStore"]) {
+                SEL s = NSSelectorFromString(sm);
+                if ([c respondsToSelector:s]) {
+                    @try {
+                        id inst = ((SF_MsgSend0)objc_msgSend)((id)c, s);
+                        if (inst && ![probes containsObject:inst]) [probes addObject:inst];
+                    } @catch (__unused NSException *e) { }
+                }
+            }
+        }
+
+        static NSString *lastProbeClass = nil;
+        for (id probe in probes) {
+            if (![probe respondsToSelector:rs]) continue;
+            NSString *cn = NSStringFromClass([probe class]);
+            if (![cn isEqualToString:lastProbeClass ?: @""]) {
+                lastProbeClass = cn;
+                sf_log(@"[PROBE] 命中 lottery 对象 class=%@", cn);
+            }
             @try {
                 NSMethodSignature *ms = [probe methodSignatureForSelector:rs];
+                long long got = -1;
                 if (ms.methodReturnLength >= 8) {
-                    long long got = ((long long (*)(id, SEL))objc_msgSend)(probe, rs);
-                    if (got >= 0 && got < 86400) remain = got;
+                    got = ((long long (*)(id, SEL))objc_msgSend)(probe, rs);
                 } else if (ms.methodReturnLength == 4) {
-                    int got = ((int (*)(id, SEL))objc_msgSend)(probe, rs);
-                    if (got >= 0 && got < 86400) remain = got;
+                    got = (long long)((int (*)(id, SEL))objc_msgSend)(probe, rs);
                 }
+                if (got >= 0 && got < 86400) { remain = got; break; }
             } @catch (__unused NSException *e) { }
         }
     }
@@ -813,8 +842,8 @@ static UILabel   *g_badge;     // 角标
 static UIView    *g_panel;     // 展开面板
 static BOOL       g_open = NO;
 static NSString  *g_status = @"待机";
-static NSInteger  g_thresholdLocal = 5;
-static NSInteger  g_cooldownLocal  = 3;
+static NSInteger  g_thresholdLocal = 60;
+static NSInteger  g_cooldownLocal  = 15;
 static BOOL       g_enabledLocal   = YES;
 
 // iOS 13+ scene API 取 keyWindow，避开 UIApplication.keyWindow 的 deprecation
@@ -883,114 +912,193 @@ static NSString *sf_logTail(NSUInteger bytes) {
 
 #pragma mark - 面板构建
 
-static UIView *sf_buildPanel(UIWindow *w) {
-    CGFloat W = MIN(320, w.bounds.size.width - 32);
-    CGFloat H = 300;
-    UIView *p = [[UIView alloc] initWithFrame:CGRectMake(16, 120, W, H)];
-    p.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.96];
-    p.layer.cornerRadius = 14;
-    p.layer.borderWidth = 1;
-    p.layer.borderColor = [UIColor colorWithWhite:0.25 alpha:1].CGColor;
+// 秒数格式化：>=60 显示「X 分 Y 秒」，否则「X 秒」
+static NSString *sf_fmtSecs(NSInteger sec) {
+    if (sec < 60) return [NSString stringWithFormat:@"%ld 秒", (long)sec];
+    NSInteger m = sec / 60, r = sec % 60;
+    return r > 0 ? [NSString stringWithFormat:@"%ld 分 %ld 秒", (long)m, (long)r]
+                 : [NSString stringWithFormat:@"%ld 分钟", (long)m];
+}
 
-    CGFloat y = 12;
-    UILabel *title = mkLabel(@"SuperFudai",
-                             [UIFont boldSystemFontOfSize:16],
-                             [UIColor whiteColor]);
-    title.frame = CGRectMake(14, y, W - 28, 22);
+// ===== 配色体系 =====
+static UIColor *SFColBG(void)     { return [UIColor colorWithRed:0.11 green:0.11 blue:0.13 alpha:0.98]; }
+static UIColor *SFColCard(void)   { return [UIColor colorWithRed:0.17 green:0.17 blue:0.20 alpha:1]; }
+static UIColor *SFColAccent(void) { return [UIColor colorWithRed:1.00 green:0.62 blue:0.24 alpha:1]; }
+static UIColor *SFColText(void)   { return [UIColor whiteColor]; }
+static UIColor *SFColSub(void)    { return [UIColor colorWithRed:0.62 green:0.62 blue:0.68 alpha:1]; }
+static UIColor *SFColGreen(void)  { return [UIColor colorWithRed:0.30 green:0.82 blue:0.48 alpha:1]; }
+static UIColor *SFColGray(void)   { return [UIColor colorWithRed:0.30 green:0.30 blue:0.35 alpha:1]; }
+
+static UILabel *mkPill(NSString *text, UIColor *bg, UIColor *fg) {
+    UILabel *l = [UILabel new];
+    l.text = text;
+    l.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightSemibold];
+    l.textColor = fg;
+    l.backgroundColor = bg;
+    l.textAlignment = NSTextAlignmentCenter;
+    l.layer.cornerRadius = 9;
+    l.layer.masksToBounds = YES;
+    return l;
+}
+
+static UIButton *mkBtn2(NSString *title, UIColor *bg, UIColor *fg, SEL sel, NSInteger tag) {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:fg forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    b.backgroundColor = bg;
+    b.layer.cornerRadius = 11;
+    b.tag = tag;
+    [b addTarget:[SFOverlay class] action:sel forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
+
+static UIView *sf_buildPanel(UIWindow *w) {
+    CGFloat W = MIN(330, w.bounds.size.width - 28);
+    CGFloat H = 448;
+    UIView *p = [[UIView alloc] initWithFrame:CGRectMake(14, 104, W, H)];
+    p.backgroundColor = SFColBG();
+    p.layer.cornerRadius = 18;
+    p.layer.shadowColor = [UIColor blackColor].CGColor;
+    p.layer.shadowOpacity = 0.5;
+    p.layer.shadowOffset = CGSizeMake(0, 10);
+    p.layer.shadowRadius = 20;
+
+    // 顶部强调条
+    UIView *bar = [[UIView alloc] initWithFrame:CGRectMake(20, 0, W - 40, 3)];
+    bar.backgroundColor = SFColAccent();
+    bar.layer.cornerRadius = 1.5;
+    [p addSubview:bar];
+
+    CGFloat y = 16;
+
+    // 标题 + 关闭
+    UILabel *title = mkLabel(@"SuperFudai", [UIFont boldSystemFontOfSize:17], SFColText());
+    title.frame = CGRectMake(18, y, W - 84, 22);
     [p addSubview:title];
-    y += 28;
+
+    UILabel *sub = mkLabel(@"超级福袋自动参与", [UIFont systemFontOfSize:11], SFColSub());
+    sub.frame = CGRectMake(18, y + 23, W - 84, 15);
+    [p addSubview:sub];
+
+    UIButton *close = mkBtn2(@"×", SFColCard(), SFColSub(), @selector(onClose), 203);
+    close.frame = CGRectMake(W - 50, y - 2, 32, 32);
+    close.layer.cornerRadius = 16;
+    close.titleLabel.font = [UIFont systemFontOfSize:19 weight:UIFontWeightLight];
+    [p addSubview:close];
+
+    y += 50;
+
+    // 状态卡
+    UIView *card = [[UIView alloc] initWithFrame:CGRectMake(14, y, W - 28, 52)];
+    card.backgroundColor = [SFColAccent() colorWithAlphaComponent:0.13];
+    card.layer.cornerRadius = 13;
+    [p addSubview:card];
+
+    UILabel *dot = mkLabel(@"●", [UIFont systemFontOfSize:10], SFColAccent());
+    dot.frame = CGRectMake(12, 0, 16, 52);
+    dot.textAlignment = NSTextAlignmentCenter;
+    [card addSubview:dot];
 
     UILabel *state = mkLabel(g_status,
-                             [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightRegular],
-                             [UIColor colorWithRed:1 green:0.72 blue:0.3 alpha:1]);
-    state.frame = CGRectMake(14, y, W - 28, 40);
+                             [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightSemibold],
+                             SFColText());
+    state.frame = CGRectMake(32, 6, W - 58, 22);
     state.tag = 100;
-    [p addSubview:state];
-    y += 46;
+    [card addSubview:state];
+
+    UILabel *hint = mkLabel(@"进直播间开福袋后自动参与", [UIFont systemFontOfSize:10], SFColSub());
+    hint.frame = CGRectMake(32, 28, W - 58, 18);
+    [card addSubview:hint];
+
+    y += 52 + 16;
 
     // 阈值
-    UILabel *lth = mkLabel(@"剩余多少秒参与",
-                           [UIFont systemFontOfSize:12],
-                           [UIColor lightGrayColor]);
-    lth.frame = CGRectMake(14, y, W - 28, 18);
+    UILabel *lth = mkLabel(@"剩余多久参与", [UIFont systemFontOfSize:12 weight:UIFontWeightMedium], SFColSub());
+    lth.frame = CGRectMake(18, y, W - 130, 18);
     [p addSubview:lth];
-    y += 20;
 
-    UISlider *sth = [[UISlider alloc] initWithFrame:CGRectMake(14, y, W - 80, 30)];
-    sth.minimumValue = 1;
-    sth.maximumValue = 30;
+    UILabel *vth = mkPill(sf_fmtSecs(g_thresholdLocal),
+                          [SFColAccent() colorWithAlphaComponent:0.20], SFColAccent());
+    vth.frame = CGRectMake(W - 112, y - 3, 94, 24);
+    vth.tag = 102;
+    [p addSubview:vth];
+    y += 22;
+
+    UISlider *sth = [[UISlider alloc] initWithFrame:CGRectMake(18, y, W - 36, 32)];
+    sth.minimumValue = 10;
+    sth.maximumValue = 300;
     sth.value = (float)g_thresholdLocal;
+    sth.minimumTrackTintColor = SFColAccent();
+    sth.maximumTrackTintColor = SFColCard();
+    sth.thumbTintColor = SFColAccent();
     sth.tag = 101;
     [sth addTarget:[SFOverlay class] action:@selector(onThreshold:)
         forControlEvents:UIControlEventValueChanged];
     [p addSubview:sth];
-
-    UILabel *vth = mkLabel([NSString stringWithFormat:@"%ld 秒", (long)g_thresholdLocal],
-                           [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium],
-                           [UIColor whiteColor]);
-    vth.frame = CGRectMake(W - 60, y, 46, 30);
-    vth.tag = 102;
-    [p addSubview:vth];
     y += 38;
 
-    // 冷却
-    UILabel *lcd = mkLabel(@"两次参与最小间隔",
-                           [UIFont systemFontOfSize:12],
-                           [UIColor lightGrayColor]);
-    lcd.frame = CGRectMake(14, y, W - 28, 18);
+    // 间隔
+    UILabel *lcd = mkLabel(@"两次参与最小间隔", [UIFont systemFontOfSize:12 weight:UIFontWeightMedium], SFColSub());
+    lcd.frame = CGRectMake(18, y, W - 130, 18);
     [p addSubview:lcd];
-    y += 20;
 
-    UISlider *scd = [[UISlider alloc] initWithFrame:CGRectMake(14, y, W - 80, 30)];
-    scd.minimumValue = 0;
-    scd.maximumValue = 15;
+    UILabel *vcd = mkPill(sf_fmtSecs(g_cooldownLocal),
+                          [SFColGreen() colorWithAlphaComponent:0.18], SFColGreen());
+    vcd.frame = CGRectMake(W - 112, y - 3, 94, 24);
+    vcd.tag = 104;
+    [p addSubview:vcd];
+    y += 22;
+
+    UISlider *scd = [[UISlider alloc] initWithFrame:CGRectMake(18, y, W - 36, 32)];
+    scd.minimumValue = 3;
+    scd.maximumValue = 180;
     scd.value = (float)g_cooldownLocal;
+    scd.minimumTrackTintColor = SFColGreen();
+    scd.maximumTrackTintColor = SFColCard();
+    scd.thumbTintColor = SFColGreen();
     scd.tag = 103;
     [scd addTarget:[SFOverlay class] action:@selector(onCooldown:)
         forControlEvents:UIControlEventValueChanged];
     [p addSubview:scd];
-
-    UILabel *vcd = mkLabel([NSString stringWithFormat:@"%ld 秒", (long)g_cooldownLocal],
-                           [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium],
-                           [UIColor whiteColor]);
-    vcd.frame = CGRectMake(W - 60, y, 46, 30);
-    vcd.tag = 104;
-    [p addSubview:vcd];
-    y += 38;
+    y += 40;
 
     // 按钮行
-    UIButton *b1 = mkButton(g_enabledLocal ? @"暂停" : @"启动",
-                            [UIColor colorWithRed:0.2 green:0.5 blue:1 alpha:1],
-                            [UIColor whiteColor],
-                            [SFOverlay class], @selector(onToggle));
-    b1.frame = CGRectMake(14, y, (W - 40) / 3, 34);
+    CGFloat bw = (W - 36 - 16) / 3;
+    UIButton *b1 = mkBtn2(g_enabledLocal ? @"暂停" : @"启动", SFColAccent(),
+                          [UIColor colorWithRed:0.12 green:0.10 blue:0.05 alpha:1],
+                          @selector(onToggle), 200);
+    b1.frame = CGRectMake(18, y, bw, 38);
     [p addSubview:b1];
 
-    UIButton *b2 = mkButton(@"解冻",
-                            [UIColor colorWithRed:0.2 green:0.7 blue:0.35 alpha:1],
-                            [UIColor whiteColor],
-                            [SFOverlay class], @selector(onUnfreeze));
-    b2.frame = CGRectMake(14 + (W - 40) / 3 + 6, y, (W - 40) / 3, 34);
+    UIButton *b2 = mkBtn2(@"解冻", SFColGreen(),
+                          [UIColor colorWithRed:0.06 green:0.14 blue:0.09 alpha:1],
+                          @selector(onUnfreeze), 201);
+    b2.frame = CGRectMake(18 + bw + 8, y, bw, 38);
     [p addSubview:b2];
 
-    UIButton *b3 = mkButton(@"刷新日志",
-                            [UIColor colorWithWhite:0.25 alpha:1],
-                            [UIColor whiteColor],
-                            [SFOverlay class], @selector(onRefresh));
-    b3.frame = CGRectMake(14 + 2 * ((W - 40) / 3 + 6), y, (W - 40) / 3, 34);
+    UIButton *b3 = mkBtn2(@"刷新", SFColGray(), SFColText(),
+                          @selector(onRefresh), 202);
+    b3.frame = CGRectMake(18 + 2 * (bw + 8), y, bw, 38);
     [p addSubview:b3];
-    y += 42;
+    y += 50;
 
-    // 日志尾巴
-    UITextView *log = [[UITextView alloc] initWithFrame:CGRectMake(14, y, W - 28, H - y - 12)];
+    // 日志
+    UIView *logBox = [[UIView alloc] initWithFrame:CGRectMake(14, y, W - 28, H - y - 14)];
+    logBox.backgroundColor = [UIColor colorWithRed:0.07 green:0.07 blue:0.09 alpha:1];
+    logBox.layer.cornerRadius = 12;
+    logBox.layer.borderWidth = 1;
+    logBox.layer.borderColor = [SFColCard() colorWithAlphaComponent:0.8].CGColor;
+    [p addSubview:logBox];
+
+    UITextView *log = [[UITextView alloc] initWithFrame:CGRectMake(8, 6, W - 44, H - y - 26)];
     log.editable = NO;
-    log.backgroundColor = [UIColor colorWithWhite:0.03 alpha:1];
-    log.textColor = [UIColor colorWithWhite:0.8 alpha:1];
+    log.backgroundColor = [UIColor clearColor];
+    log.textColor = [UIColor colorWithRed:0.78 green:0.78 blue:0.82 alpha:1];
     log.font = [UIFont fontWithName:@"Menlo" size:9] ?: [UIFont systemFontOfSize:9];
-    log.layer.cornerRadius = 8;
     log.text = sf_logTail(3000);
     log.tag = 105;
-    [p addSubview:log];
+    [logBox addSubview:log];
 
     return p;
 }
@@ -1011,15 +1119,21 @@ static UIView *sf_buildPanel(UIWindow *w) {
             return;
         }
 
-        CGFloat bw = 64, bh = 30;
+        CGFloat bw = 72, bh = 34;
         g_badge = [[UILabel alloc] initWithFrame:CGRectMake(w.bounds.size.width - bw - 12, 92, bw, bh)];
-        g_badge.text = @"SF ●";
+        g_badge.text = @"福袋 ●";
         g_badge.textAlignment = NSTextAlignmentCenter;
-        g_badge.font = [UIFont boldSystemFontOfSize:13];
-        g_badge.textColor = [UIColor whiteColor];
-        g_badge.backgroundColor = [UIColor colorWithRed:0.85 green:0.35 blue:0.1 alpha:0.92];
-        g_badge.layer.cornerRadius = 15;
+        g_badge.font = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
+        g_badge.textColor = [UIColor colorWithRed:1 green:0.62 blue:0.24 alpha:1];
+        g_badge.backgroundColor = [UIColor colorWithRed:0.13 green:0.13 blue:0.16 alpha:0.95];
+        g_badge.layer.cornerRadius = 17;
         g_badge.layer.masksToBounds = YES;
+        g_badge.layer.borderWidth = 1.3;
+        g_badge.layer.borderColor = [UIColor colorWithRed:1 green:0.62 blue:0.24 alpha:0.85].CGColor;
+        g_badge.layer.shadowColor = [UIColor blackColor].CGColor;
+        g_badge.layer.shadowOpacity = 0.35;
+        g_badge.layer.shadowOffset = CGSizeMake(0, 4);
+        g_badge.layer.shadowRadius = 8;
         g_badge.userInteractionEnabled = YES;
         [w addSubview:g_badge];
 
@@ -1063,9 +1177,13 @@ static UIView *sf_buildPanel(UIWindow *w) {
         t.numberOfLines = 0;
         t.font = [UIFont boldSystemFontOfSize:14];
         t.textColor = [UIColor whiteColor];
-        t.backgroundColor = [UIColor colorWithRed:0.8 green:0.15 blue:0.1 alpha:0.94];
-        t.layer.cornerRadius = 12;
+        t.backgroundColor = [UIColor colorWithRed:0.80 green:0.16 blue:0.13 alpha:0.96];
+        t.layer.cornerRadius = 16;
         t.layer.masksToBounds = YES;
+        t.layer.shadowColor = [UIColor blackColor].CGColor;
+        t.layer.shadowOpacity = 0.4;
+        t.layer.shadowOffset = CGSizeMake(0, 6);
+        t.layer.shadowRadius = 12;
         t.alpha = 0;
         [w addSubview:t];
 
@@ -1129,9 +1247,9 @@ static UIView *sf_buildPanel(UIWindow *w) {
     sf_setThreshold(g_thresholdLocal);
     if (g_panel) {
         UILabel *v = (UILabel *)[g_panel viewWithTag:102];
-        if (v) v.text = [NSString stringWithFormat:@"%ld 秒", (long)g_thresholdLocal];
+        if (v) v.text = sf_fmtSecs(g_thresholdLocal);
     }
-    [self updateStatus:[NSString stringWithFormat:@"阈值 %ld 秒", (long)g_thresholdLocal]];
+    [self updateStatus:[NSString stringWithFormat:@"阈值 %@", sf_fmtSecs(g_thresholdLocal)]];
 }
 
 + (void)onCooldown:(UISlider *)s {
@@ -1139,21 +1257,27 @@ static UIView *sf_buildPanel(UIWindow *w) {
     sf_setCooldown(g_cooldownLocal);
     if (g_panel) {
         UILabel *v = (UILabel *)[g_panel viewWithTag:104];
-        if (v) v.text = [NSString stringWithFormat:@"%ld 秒", (long)g_cooldownLocal];
+        if (v) v.text = sf_fmtSecs(g_cooldownLocal);
     }
 }
 
 + (void)onToggle {
     g_enabledLocal = !g_enabledLocal;
     sf_setEnabled(g_enabledLocal);
-    if (g_panel) {
-        UIButton *b = (UIButton *)[g_panel.subviews firstObject];
-        for (UIView *v in g_panel.subviews) {
-            if ([v isKindOfClass:[UIButton class]]) { b = (UIButton *)v; break; }
-        }
-        if (b) [b setTitle:(g_enabledLocal ? @"暂停" : @"启动") forState:UIControlStateNormal];
+    UIButton *b = (UIButton *)[g_panel viewWithTag:200];
+    if (b) {
+        [b setTitle:(g_enabledLocal ? @"暂停" : @"启动") forState:UIControlStateNormal];
+        b.backgroundColor = g_enabledLocal ? SFColAccent() : SFColGray();
     }
     [self updateStatus:(g_enabledLocal ? @"运行中" : @"已暂停")];
+}
+
++ (void)onClose {
+    sf_ui(^{
+        [g_panel removeFromSuperview];
+        g_panel = nil;
+        g_open = NO;
+    });
 }
 
 + (void)onUnfreeze {
