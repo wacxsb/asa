@@ -648,6 +648,48 @@ static void sf_installHooks(void) {
         }
         if (ms) free(ms);
     }
+    // 第二遍：关键 selector 不看类名，全类扫。
+    // 主类可能被子类 override，或落在名字不含 lottery 的类上 —— 那样第一遍永远钩不到。
+    static const char *kCrit[] = {
+        "onLotteryButtonClick", "lotteryFloatingViewClicked", "lotteryFloatingViewClicked:",
+        "lotteryItemDidClick", "lotteryItemClick",
+        "p_countDownLottery:", "p_handleLotteryCountDownIfNeeded:",
+        "setCurrentLottery:", "p_receiveLotteryModel:", "setLotteryModel:",
+        "setLotteryConfig:", "setLotteryInfo:", "resetLotteryInfo",
+        "checkToShowLotteryResult", "receivedLotteryEndForResult:", "setLotteryDrawTime:",
+        "getCurrentLotteryRemainTime",
+    };
+    const NSUInteger critN = sizeof(kCrit) / sizeof(kCrit[0]);
+    NSUInteger critHit = 0;
+
+    for (unsigned int i = 0; i < count; i++) {
+        Class c = classes[i];
+        unsigned int mc = 0;
+        Method *ms = class_copyMethodList(c, &mc);
+        for (unsigned int j = 0; j < mc; j++) {
+            SEL sel = method_getName(ms[j]);
+            const char *sn = sel_getName(sel);
+            BOOL isCrit = NO;
+            for (NSUInteger k = 0; k < critN; k++) {
+                if (strcmp(sn, kCrit[k]) == 0) { isCrit = YES; break; }
+            }
+            if (!isCrit) continue;
+            SFKind kind;
+            if (!sf_selMatches(sel, &kind)) continue;
+            NSString *key = [NSString stringWithFormat:@"%s:%s", class_getName(c), sn];
+            if ([seen containsObject:key]) continue;
+            [seen addObject:key];
+            if (kind == SFKindJoin || kind == SFKindOpen) {
+                NSString *cn = [NSString stringWithUTF8String:class_getName(c)];
+                if (![g_joinClassNames containsObject:cn]) [g_joinClassNames addObject:cn];
+            }
+            sf_hookOne(c, ms[j], kind);
+            critHit++;
+        }
+        if (ms) free(ms);
+    }
+    if (critHit > 0) sf_log(@"[CRIT] 第二遍补钩 %lu 处（不看类名）", (unsigned long)critHit);
+
     free(classes);
 
     sf_log(@"挂钩 %lu 个方法，参与类 %lu 个",
@@ -905,9 +947,19 @@ static NSString *sf_logTail(NSUInteger bytes) {
     NSString *p = sf_docPath(@"SF.log");
     NSData *d = [NSData dataWithContentsOfFile:p];
     if (!d) return @"(SF.log 不存在)";
-    if (d.length > bytes) d = [d subdataWithRange:NSMakeRange(d.length - bytes, bytes)];
+    if (d.length > bytes) {
+        d = [d subdataWithRange:NSMakeRange(d.length - bytes, bytes)];
+        // 截断点可能落在中文多字节字符中间，UTF-8 解码会整串失败 → 跳到下一个换行
+        NSString *probe = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+        if (!probe) {
+            const uint8_t *b = (const uint8_t *)d.bytes;
+            NSUInteger i = 0;
+            while (i < d.length && b[i] != '\n') i++;
+            if (i < d.length) d = [d subdataWithRange:NSMakeRange(i + 1, d.length - i - 1)];
+        }
+    }
     NSString *s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: @"";
-    return s.length ? s : @"(空)";
+    return s.length ? s : @"(日志尾部解码失败或为空)";
 }
 
 #pragma mark - 面板构建
@@ -1273,6 +1325,7 @@ static UIView *sf_buildPanel(UIWindow *w) {
 }
 
 + (void)onClose {
+    sf_log(@"[UI] 关闭被点击");
     sf_ui(^{
         [g_panel removeFromSuperview];
         g_panel = nil;
@@ -1287,6 +1340,7 @@ static UIView *sf_buildPanel(UIWindow *w) {
 }
 
 + (void)onRefresh {
+    sf_log(@"[UI] 刷新被点击");
     if (!g_panel) return;
     UITextView *log = (UITextView *)[g_panel viewWithTag:105];
     if (log) {
