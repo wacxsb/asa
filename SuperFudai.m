@@ -715,6 +715,8 @@ static void sf_installHooks(void) {
 static NSMutableArray<FDCapReq *> *g_reqs;
 static FDCapReq *g_joinTpl;              // 被认定为「参与」的请求模板
 static BOOL     g_capturing = YES;       // 是否记录请求
+static unsigned long g_reqTotal = 0;     // 所有 task 计数（验证钩子是否活着）
+static unsigned long g_reqMatched = 0;   // 命中关键词的
 
 static NSData *sf_bodyOf(NSURLRequest *req) {
     if (req.HTTPBody) return req.HTTPBody;
@@ -810,6 +812,52 @@ static void sf_netRecord(FDCapReq *rec) {
         if (handler) handler(d, r, e);
     };
     return [self sf_dataTaskWithRequest:request completionHandler:wrap];
+}
+
+@end
+
+
+
+#pragma mark - NSURLSessionTask 钩子（覆盖所有 task 创建方式）
+
+// dataTaskWithRequest:completionHandler: 只是创建方式之一。
+// 不管走哪个变体，最终都要 resume —— 在这里抓最全。
+@interface NSURLSessionTask (SFNet)
+@end
+
+@implementation NSURLSessionTask (SFNet)
+
+- (void)sf_resume {
+    if (g_capturing) {
+        NSURLRequest *req = self.originalRequest ?: self.currentRequest;
+        NSString *url = req.URL.absoluteString ?: @"";
+        @synchronized ([NSURLSession class]) {
+            g_reqTotal++;
+            if (url.length && sf_urlLooksJoin(url)) {
+                g_reqMatched++;
+                if (sf_urlIsJoinAction(url)) {
+                    FDCapReq *rec = [FDCapReq new];
+                    rec.method  = req.HTTPMethod;
+                    rec.url     = url;
+                    rec.headers = req.allHTTPHeaderFields;
+                    rec.body    = sf_bodyOf(req);
+                    rec.at      = [NSDate date];
+                    if (!g_joinTpl || [url isEqualToString:g_joinTpl.url] || !g_joinTpl.url.length) {
+                        g_joinTpl = rec;
+                        sf_log(@"[NET] ★ 捕获参与请求模板 → %@", url);
+                    }
+                }
+            }
+            if (g_reqTotal == 1 || g_reqTotal == 5 || g_reqTotal == 20 ||
+                g_reqTotal == 50 || g_reqTotal == 100 || g_reqTotal == 200 ||
+                g_reqTotal % 500 == 0) {
+                sf_log(@"[NET] 会话活动 total=%lu matched=%lu tpl=%@",
+                       (unsigned long)g_reqTotal, (unsigned long)g_reqMatched,
+                       g_joinTpl ? @"有" : @"无");
+            }
+        }
+    }
+    [self sf_resume];
 }
 
 @end
@@ -946,9 +994,18 @@ static void sf_installNetworkTap(void) {
                     @selector(sf_dataTaskWithRequest:completionHandler:));
         if (m && w) {
             method_exchangeImplementations(m, w);
-            sf_log(@"[NET] 网络抓包已安装");
+            sf_log(@"[NET] dataTask 钩子已安装");
         } else {
-            sf_log(@"[NET] 网络钩子安装失败");
+            sf_log(@"[NET] dataTask 钩子安装失败");
+        }
+
+        Method rm = class_getInstanceMethod([NSURLSessionTask class], @selector(resume));
+        Method rw = class_getInstanceMethod([NSURLSessionTask class], @selector(sf_resume));
+        if (rm && rw) {
+            method_exchangeImplementations(rm, rw);
+            sf_log(@"[NET] NSURLSessionTask resume 钩子已安装（覆盖全部 task）");
+        } else {
+            sf_log(@"[NET] resume 钩子安装失败");
         }
     });
 }
