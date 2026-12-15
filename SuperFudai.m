@@ -134,6 +134,7 @@ static BOOL sf_haveJoinTemplate(void);
 static BOOL sf_tapView(UIView *v);
 static BOOL sf_tryUIClick(void);
 static UIWindow *SFKeyWindow(void);
+static BOOL sf_isOverlayView(UIView *v);
 static void sf_collect(UIView *root, NSMutableArray *out, Class cls);
 static void sf_startTimer(void);
 static void sf_stopTimer(void);
@@ -802,6 +803,7 @@ static void sf_netRecord(FDCapReq *rec) {
 // 扫视图树，找文字命中关键词的元素（UILabel.text + accessibilityLabel 都查）
 static UIView *sf_scanText(UIView *root, NSArray<NSString *> *keys) {
     if (!root) return nil;
+    if (sf_isOverlayView(root)) return nil;   // 绝不扫自己的浮球/面板
     NSString *t = nil;
     if ([root isKindOfClass:[UILabel class]]) t = ((UILabel *)root).text;
     if (!t.length) t = root.accessibilityLabel;
@@ -866,9 +868,10 @@ static BOOL sf_tapView(UIView *v) {
     NSMutableArray *btns = [NSMutableArray new];
     sf_collect(scope, btns, [UIButton class]);
     for (UIButton *b in btns) {
-        if (!b.hidden && b.enabled && b.alpha > 0.1) {
+        NSString *t = b.currentTitle ?: b.titleLabel.text ?: @"";
+        if (!b.hidden && b.enabled && b.alpha > 0.1 && t.length) {
             [b sendActionsForControlEvents:UIControlEventTouchUpInside];
-            sf_log(@"[UI] 点击(邻近按钮) → %@", b.currentTitle ?: @"");
+            sf_log(@"[UI] 点击(邻近按钮) → %@", t);
             return YES;
         }
     }
@@ -890,6 +893,7 @@ static NSString *sf_windowTextDump(UIWindow *w) {
     sf_collect(w, labels, [UILabel class]);
     NSMutableString *m = [NSMutableString new];
     for (UILabel *l in labels) {
+        if (sf_isOverlayView(l)) continue;
         if (l.text.length && !l.hidden && l.alpha > 0.1) {
             [m appendFormat:@"%@ | ", l.text];
             if (m.length > 600) break;
@@ -905,7 +909,7 @@ static BOOL sf_tryUIClick(void) {
     if (!w) return NO;
 
     // 1. 找福袋入口
-    UIView *badge = sf_scanText(w, @[@"福袋免费抽", @"福袋", @"免费抽", @"抽福袋", @"幸运抽"]);
+    UIView *badge = sf_scanText(w, @[@"福袋免费抽", @"免费抽福袋", @"免费抽", @"抽福袋", @"幸运抽"]);
     if (!badge) {
         sf_log(@"[UI] 未识别到福袋入口");
         return NO;
@@ -1266,7 +1270,7 @@ static void sf_onTick(void) {
 
         if (!locked) {
             UIView *badge = sf_scanText(SFKeyWindow(),
-                @[@"福袋免费抽", @"福袋", @"免费抽", @"抽福袋", @"幸运抽"]);
+                @[@"福袋免费抽", @"免费抽福袋", @"免费抽", @"抽福袋", @"幸运抽"]);
             if (badge) {
                 sf_log(@"[UI] 发现福袋入口 → 尝试点击");
                 if (sf_tryUIClick()) {
@@ -1455,6 +1459,14 @@ NSString *sf_dumpState(void) {
 
 static UILabel   *g_badge;     // 角标
 static UIView    *g_panel;     // 展开面板
+
+// 判断某个视图是否属于我们自己的浮球/面板 —— 扫描时必须排除
+static BOOL sf_isOverlayView(UIView *v) {
+    for (UIView *cur = v; cur; cur = cur.superview) {
+        if (cur == g_badge || cur == g_panel) return YES;
+    }
+    return NO;
+}
 static BOOL       g_open = NO;
 static NSTimer   *g_logTimer = nil;
 static NSString  *g_status = @"待机";
