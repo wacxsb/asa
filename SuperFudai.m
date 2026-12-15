@@ -136,6 +136,7 @@ static BOOL sf_tryUIClick(void);
 static BOOL sf_synthTap(UIView *v);
 static BOOL sf_directTouches(UIView *v);
 static BOOL sf_accessibilityTap(UIView *v);
+static void sf_logAncestors(UIView *v);
 static UIWindow *SFKeyWindow(void);
 static BOOL sf_isOverlayView(UIView *v);
 static void sf_collect(UIView *root, NSMutableArray *out, Class cls);
