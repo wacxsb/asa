@@ -1357,6 +1357,22 @@ static void sf_onTick(void) {
 }
 
 
+static void sf_startTimer(void) {
+    static dispatch_source_t src;
+    if (src) return;
+    src = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                 dispatch_get_main_queue());
+    dispatch_source_set_timer(src, dispatch_time(DISPATCH_TIME_NOW, 0),
+                              (uint64_t)NSEC_PER_SEC, (uint64_t)(NSEC_PER_SEC / 10));
+    dispatch_source_set_event_handler(src, ^{ sf_onTick(); });
+    dispatch_resume(src);
+    sf_log(@"调度器已启动（每秒检查）");
+}
+
+static void sf_stopTimer(void) {
+    sf_log(@"调度器停止（冻结/结束）");
+}
+
 #pragma mark - 启动
 
 static void sf_boot(void) {
