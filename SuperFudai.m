@@ -132,6 +132,7 @@ static BOOL sf_replayJoin(void);
 static BOOL sf_haveJoinTemplate(void);
 static BOOL sf_tapView(UIView *v);
 static BOOL sf_tryUIClick(void);
+static UIWindow *SFKeyWindow(void);
 static void sf_collect(UIView *root, NSMutableArray *out, Class cls);
 static void sf_startTimer(void);
 static void sf_stopTimer(void);
