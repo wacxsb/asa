@@ -101,6 +101,7 @@ static NSInteger  g_rounds    = 0;
 static BOOL       g_frozen    = NO;
 
 static NSDate *g_lastJoinAt;
+static NSTimeInterval g_joinedLockUntil = 0;   // UI 点击锁定截止时间戳
 static __weak id g_model;
 static Class     g_joinClass = Nil;
 static SEL       g_joinSel   = NULL;
@@ -250,6 +251,7 @@ static void sf_absorbModel(id obj) {
     if (roomChanged) {
         sf_log(@"[ROOM] 切换直播间 room=%@", g_roomId ?: @"-");
         sf_armNewRound();                       // 清上一轮 lotteryId / 已参与 / 剩余秒
+        sf_onMainSync(^{ g_joinedLockUntil = 0; });
         if (!g_enabled) {
             g_enabled = YES;
             sf_log(@"[ROOM] 新直播间，自动恢复运行");
@@ -1252,6 +1254,39 @@ static void sf_onTick(void) {
     if (!g_enabled) return;
     if (sf_is_frozen()) return;
 
+    NSTimeInterval nowTs = [[NSDate date] timeIntervalSince1970];
+
+    // ── UI 识别：不依赖倒计时。每秒扫屏幕，看到福袋入口就点 ──
+    static NSTimeInterval lastScan = 0;
+    static NSTimeInterval lastDump = 0;
+    if (nowTs - lastScan >= 1.0) {
+        lastScan = nowTs;
+
+        BOOL locked = (nowTs < g_joinedLockUntil);
+
+        if (!locked) {
+            UIView *badge = sf_scanText(SFKeyWindow(),
+                @[@"福袋免费抽", @"福袋", @"免费抽", @"抽福袋", @"幸运抽"]);
+            if (badge) {
+                sf_log(@"[UI] 发现福袋入口 → 尝试点击");
+                if (sf_tryUIClick()) {
+                    g_joined = YES;
+                    g_lastJoinAt = [NSDate date];
+                    g_joinedLockUntil = nowTs + 360;   // 6 分钟内不重复点
+                    g_rounds += 1;
+                    sf_log(@"第 %ld 轮参与（UI 入口）", (long)g_rounds);
+                    [SFOverlay updateStatus:@"已点击参与"];
+                    return;
+                }
+            } else if (nowTs - lastDump >= 8.0) {
+                // 找不到入口时，每 8 秒把可见文字打一次，便于调关键词
+                lastDump = nowTs;
+                sf_log(@"[UI] 未见福袋入口，当前文字：%@", sf_windowTextDump(SFKeyWindow()));
+            }
+        }
+    }
+
+    // ── 倒计时逻辑（有数据时用；没有也不影响上面的 UI 点击）──
     __block long long remain = -1;
     sf_onMainSync( ^{
         if (g_remaining >= 0) {
@@ -1261,13 +1296,10 @@ static void sf_onTick(void) {
         }
     });
 
-    // 主动问 getCurrentLotteryRemainTime（真实 getter）
-    // g_model 只有 setter 触发才有；setter 不走这条路时用单例兜底
     if (remain < 0) {
         SEL rs = NSSelectorFromString(@"getCurrentLotteryRemainTime");
         NSMutableArray *probes = [NSMutableArray new];
         if (g_model) [probes addObject:g_model];
-
         for (NSString *cn in @[@"AWELiveCommercialLotteryComponent",
                                @"AWELiveCommercialLotteryFloatingView",
                                @"IESLiveLotteryStore",
@@ -1286,15 +1318,8 @@ static void sf_onTick(void) {
                 }
             }
         }
-
-        static NSString *lastProbeClass = nil;
         for (id probe in probes) {
             if (![probe respondsToSelector:rs]) continue;
-            NSString *cn = NSStringFromClass([probe class]);
-            if (![cn isEqualToString:lastProbeClass ?: @""]) {
-                lastProbeClass = cn;
-                sf_log(@"[PROBE] 命中 lottery 对象 class=%@", cn);
-            }
             @try {
                 NSMethodSignature *ms = [probe methodSignatureForSelector:rs];
                 long long got = -1;
@@ -1308,47 +1333,29 @@ static void sf_onTick(void) {
         }
     }
 
+    if (remain < 0 || remain > 86400) return;
+
     static long long lastTickShown = -999;
-    if (remain < 0) {
-        if (lastTickShown != -998) { lastTickShown = -998;
-            sf_log(@"[TICK] 无剩余秒 (model=%@ probe=%@)",
-                   g_model ? NSStringFromClass([g_model class]) : @"nil",
-                   (g_model && [g_model respondsToSelector:NSSelectorFromString(@"getCurrentLotteryRemainTime")]) ? @"yes" : @"no"); }
-        return;
-    }
-    if (remain > 86400) return;
     if (remain != lastTickShown) {
         lastTickShown = remain;
         sf_log(@"[TICK] remain=%lld", remain);
     }
     sf_onMainSync( ^{ g_remaining = remain; });
 
-    if (remain > 0 && remain <= (long long)g_threshold) {
-        __block BOOL already = NO;
-        sf_onMainSync( ^{ already = g_joined; });
-        if (!already) {
-            sf_log(@"触发参与（剩余 %lld 秒 <= 阈值 %ld）", remain, (long)g_threshold);
-            [SFOverlay updateStatus:[NSString stringWithFormat:@"倒计时 %lld 秒", remain]];
-            sf_fireJoin();
+    // 有倒计时且到阈值：也走 UI 点击（若还没被上面的入口扫描点到）
+    if (remain > 0 && remain <= (long long)g_threshold &&
+        [[NSDate date] timeIntervalSince1970] >= g_joinedLockUntil) {
+        sf_log(@"触发参与（剩余 %lld 秒 <= 阈值 %ld）", remain, (long)g_threshold);
+        if (sf_tryUIClick()) {
+            g_joined = YES;
+            g_lastJoinAt = [NSDate date];
+            g_joinedLockUntil = nowTs + 360;
+            g_rounds += 1;
+            sf_log(@"第 %ld 轮参与（倒计时触发）", (long)g_rounds);
         }
     }
 }
 
-static void sf_startTimer(void) {
-    static dispatch_source_t src;
-    if (src) return;
-    src = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
-                                 dispatch_get_main_queue());
-    dispatch_source_set_timer(src, dispatch_time(DISPATCH_TIME_NOW, 0),
-                              (uint64_t)NSEC_PER_SEC, (uint64_t)(NSEC_PER_SEC / 10));
-    dispatch_source_set_event_handler(src, ^{ sf_onTick(); });
-    dispatch_resume(src);
-    sf_log(@"调度器已启动（每秒检查）");
-}
-
-static void sf_stopTimer(void) {
-    sf_log(@"调度器停止（冻结/结束）");
-}
 
 #pragma mark - 启动
 
