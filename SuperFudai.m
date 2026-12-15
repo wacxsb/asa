@@ -135,6 +135,7 @@ static BOOL sf_tapView(UIView *v);
 static BOOL sf_tryUIClick(void);
 static BOOL sf_synthTap(UIView *v);
 static BOOL sf_directTouches(UIView *v);
+static BOOL sf_accessibilityTap(UIView *v);
 static UIWindow *SFKeyWindow(void);
 static BOOL sf_isOverlayView(UIView *v);
 static void sf_collect(UIView *root, NSMutableArray *out, Class cls);
@@ -878,15 +879,18 @@ static BOOL sf_tapView(UIView *v) {
         }
     }
 
-    // 4. Lynx / 自绘控件：合成真实触摸
-    sf_log(@"[UI] 无原生入口，尝试合成触摸 class=%@", NSStringFromClass([v class]));
-    if (sf_synthTap(v)) {
-        sf_log(@"[UI] 合成触摸已发出");
+    // 4. 无障碍激活（安全，不注入系统事件）
+    sf_log(@"[UI] 无原生入口，尝试无障碍激活 class=%@", NSStringFromClass([v class]));
+    if (sf_accessibilityTap(v)) return YES;
+
+    // 5. 诊断祖先链，找 Lynx 真正的点击方法
+    sf_logAncestors(v);
+
+    // 6. 直接 touchesBegan/Ended（不进系统队列，安全但可能无效）
+    if (sf_directTouches(v)) {
+        sf_log(@"[UI] 直接 touches 已发（可能无效）");
         return YES;
     }
-
-    // 5. 直接 touchesBegan/Ended
-    if (sf_directTouches(v)) return YES;
 
     sf_log(@"[UI] 所有点击方式均失败 class=%@", NSStringFromClass([v class]));
     return NO;
@@ -1040,6 +1044,57 @@ static BOOL sf_directTouches(UIView *v) {
     @try { [v touchesEnded:s2 withEvent:event]; } @catch (__unused NSException *e) { }
     sf_log(@"[UI] 直接 touchesBegan/Ended 已发");
     return YES;
+}
+
+
+// ===== 安全的非原生点击 =====
+// 不再用 sendEvent 注入触摸（会把输入队列搞死）。
+// 改用 accessibilityActivate —— 不碰系统事件队列，安全。
+
+static BOOL sf_accessibilityTap(UIView *v) {
+    for (UIView *cur = v; cur; cur = cur.superview) {
+        if ([cur respondsToSelector:@selector(accessibilityActivate)]) {
+            @try {
+                BOOL ok = [cur accessibilityActivate];
+                if (ok) {
+                    sf_log(@"[UI] 无障碍激活成功 → %@", NSStringFromClass([cur class]));
+                    return YES;
+                }
+            } @catch (__unused NSException *e) { }
+        }
+    }
+    return NO;
+}
+
+// 打印祖先链 + 可疑方法名，帮我们找 Lynx 的点击入口
+static void sf_logAncestors(UIView *v) {
+    NSMutableString *m = [NSMutableString new];
+    int depth = 0;
+    for (UIView *cur = v; cur && depth < 12; cur = cur.superview, depth++) {
+        [m appendFormat:@"%@ <- ", NSStringFromClass([cur class])];
+    }
+    sf_log(@"[UI] 祖先链: %@", m);
+
+    // 在祖先里找含 tap/click/touch/handle 的方法
+    for (UIView *cur = v; cur; cur = cur.superview) {
+        Class c = [cur class];
+        unsigned int mc = 0;
+        Method *ms = class_copyMethodList(c, &mc);
+        NSMutableString *hits = [NSMutableString new];
+        for (unsigned int i = 0; i < mc; i++) {
+            NSString *sn = NSStringFromSelector(method_getName(ms[i]));
+            NSString *low = sn.lowercaseString;
+            if ([low containsString:@"tap"] || [low containsString:@"click"] ||
+                [low containsString:@"touch"] || [low containsString:@"handle"] ||
+                [low containsString:@"onclick"]) {
+                [hits appendFormat:@"%@ ", sn];
+            }
+        }
+        if (ms) free(ms);
+        if (hits.length) {
+            sf_log(@"[UI] %@ 可疑方法: %@", NSStringFromClass(c), hits);
+        }
+    }
 }
 
 #pragma mark - task 请求捕获
@@ -1351,6 +1406,14 @@ static void sf_onTick(void) {
     if (sf_is_frozen()) return;
 
     NSTimeInterval nowTs = [[NSDate date] timeIntervalSince1970];
+
+    // ── 网络心跳：每 10 秒报一次，确认是否走 NSURLSession ──
+    static NSTimeInterval lastNetHb = 0;
+    if (nowTs - lastNetHb >= 10.0) {
+        lastNetHb = nowTs;
+        sf_log(@"[NET] 心跳 total=%lu matched=%lu tpl=%@",
+               g_reqTotal, g_reqMatched, g_joinTpl ? @"有" : @"无");
+    }
 
     // ── UI 识别：不依赖倒计时。每秒扫屏幕，看到福袋入口就点 ──
     static NSTimeInterval lastScan = 0;
