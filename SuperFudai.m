@@ -137,6 +137,8 @@ static BOOL sf_synthTap(UIView *v);
 static BOOL sf_directTouches(UIView *v);
 static BOOL sf_accessibilityTap(UIView *v);
 static void sf_logAncestors(UIView *v);
+static BOOL sf_selectInTableView(UIView *v);
+static BOOL sf_coordinateTap(UIView *v);
 static UIWindow *SFKeyWindow(void);
 static BOOL sf_isOverlayView(UIView *v);
 static void sf_collect(UIView *root, NSMutableArray *out, Class cls);
@@ -884,7 +886,13 @@ static BOOL sf_tapView(UIView *v) {
     sf_log(@"[UI] 无原生入口，尝试无障碍激活 class=%@", NSStringFromClass([v class]));
     if (sf_accessibilityTap(v)) return YES;
 
-    // 5. 诊断祖先链，找 Lynx 真正的点击方法
+    // 5. 表格 cell 程序化点击（福袋在 UITableViewCell 里）
+    if (sf_selectInTableView(v)) return YES;
+
+    // 6. 坐标点击（按键精灵式：在文字坐标上点一下）
+    if (sf_coordinateTap(v)) return YES;
+
+    // 7. 诊断祖先链
     sf_logAncestors(v);
 
     // 6. 直接 touchesBegan/Ended（不进系统队列，安全但可能无效）
@@ -957,6 +965,9 @@ static BOOL sf_tryUIClick(void) {
             if (sf_tapView(btn)) {
                 sf_log(@"[UI] 已点击参与");
                 [SFOverlay updateStatus:@"已点击参与"];
+                g_joined = YES;
+                g_lastJoinAt = [NSDate date];
+                g_joinedLockUntil = [[NSDate date] timeIntervalSince1970] + 120;  // 成功锁 2 分钟
                 return;
             }
         }
@@ -1096,6 +1107,100 @@ static void sf_logAncestors(UIView *v) {
             sf_log(@"[UI] %@ 可疑方法: %@", NSStringFromClass(c), hits);
         }
     }
+}
+
+
+// ===== 表格 cell 程序化点击 =====
+// 福袋入口在 UITableViewCell 里（IESLiveShortTouchActionCell）。
+// 调用 table 的 delegate didSelectRowAtIndexPath 最安全、最接近真实点击。
+static BOOL sf_selectInTableView(UIView *v) {
+    UITableView *tv = nil;
+    UITableViewCell *cell = nil;
+
+    for (UIView *cur = v; cur; cur = cur.superview) {
+        if (!cell && [cur isKindOfClass:[UITableViewCell class]]) {
+            cell = (UITableViewCell *)cur;
+        }
+        if ([cur isKindOfClass:[UITableView class]]) {
+            tv = (UITableView *)cur;
+            break;
+        }
+    }
+    if (!tv) return NO;
+
+    NSIndexPath *ip = nil;
+    if (cell) ip = [tv indexPathForCell:cell];
+    if (!ip) {
+        sf_log(@"[UI] 找到 UITableView 但没有 cell/indexPath");
+        return NO;
+    }
+
+    id del = tv.delegate;
+    sf_log(@"[UI] 表格委托 %@ indexPath=(%ld,%ld)",
+           del ? NSStringFromClass([del class]) : @"nil",
+           (long)ip.section, (long)ip.row);
+
+    // 1. delegate didSelect
+    if (del && [del respondsToSelector:@selector(tableView:didSelectRowAtIndexPath:)]) {
+        @try {
+            [del tableView:tv didSelectRowAtIndexPath:ip];
+            sf_log(@"[UI] 已调用 didSelectRowAtIndexPath");
+            return YES;
+        } @catch (__unused NSException *e) { }
+    }
+
+    // 2. 先 select 再触发
+    @try {
+        [tv selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
+        if ([del respondsToSelector:@selector(tableView:didSelectRowAtIndexPath:)]) {
+            [del tableView:tv didSelectRowAtIndexPath:ip];
+            sf_log(@"[UI] 已 select+didSelect");
+            return YES;
+        }
+    } @catch (__unused NSException *e) { }
+
+    return NO;
+}
+
+
+// ===== 坐标点击（按键精灵式）：识别文字 → 拿坐标 → 在坐标上点 =====
+// 关键：began 和 ended 必须用同一个 UIEvent + 同一个 UITouch，只改 phase。
+// 上次卡死就是因为 ended 用了新 event/touch，系统以为手指一直没松开。
+
+static NSTimeInterval g_lastCoordTap = 0;   // 坐标点击冷却，防连环卡死
+
+static BOOL sf_coordinateTap(UIView *v) {
+    if (!v || !v.window) return NO;
+
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (now - g_lastCoordTap < 5.0) return NO;   // 5 秒内只点一次
+    g_lastCoordTap = now;
+
+    UIWindow *win = v.window;
+    CGPoint pt = [v.superview convertPoint:v.center toView:nil];
+    sf_log(@"[UI] 坐标点击 @ (%.0f,%.0f) 目标=%@", pt.x, pt.y, NSStringFromClass([v class]));
+
+    UIEvent *event = sf_newTouchEvent();
+    if (!event) { sf_log(@"[UI] 拿不到 _touchesEvent"); return NO; }
+
+    UITouch *touch = sf_makeTouch(win, v, pt, 0);   // began
+    SEL addSel = NSSelectorFromString(@"_addTouch:forDelayedDelivery:");
+    if ([event respondsToSelector:addSel]) {
+        @try { ((void (*)(id, SEL, id, BOOL))objc_msgSend)(event, addSel, touch, NO); }
+        @catch (__unused NSException *e) { }
+    }
+    [UIApplication.sharedApplication sendEvent:event];
+
+    // 同一 touch 改 ended，同一 event 再发 —— 配对，不会卡输入
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        @try {
+            [touch setValue:@(3) forKey:@"phase"];   // ended
+            [UIApplication.sharedApplication sendEvent:event];
+            sf_log(@"[UI] 坐标点击结束（ended）");
+        } @catch (__unused NSException *e) { }
+    });
+    return YES;
 }
 
 #pragma mark - task 请求捕获
@@ -1416,33 +1521,28 @@ static void sf_onTick(void) {
                g_reqTotal, g_reqMatched, g_joinTpl ? @"有" : @"无");
     }
 
-    // ── UI 识别：不依赖倒计时。每秒扫屏幕，看到福袋入口就点 ──
+    // ── UI 识别：不依赖倒计时。看到福袋入口就点，每 3 秒重试，直到点中参与 ──
     static NSTimeInterval lastScan = 0;
     static NSTimeInterval lastDump = 0;
+    static NSTimeInterval lastBadgeTap = 0;
     if (nowTs - lastScan >= 1.0) {
         lastScan = nowTs;
 
-        BOOL locked = (nowTs < g_joinedLockUntil);
-
-        if (!locked) {
-            UIView *badge = sf_scanText(SFKeyWindow(),
-                @[@"福袋免费抽", @"免费抽福袋", @"免费抽", @"抽福袋", @"幸运抽"]);
-            if (badge) {
-                sf_log(@"[UI] 发现福袋入口 → 尝试点击");
+        UIView *badge = sf_scanText(SFKeyWindow(),
+            @[@"福袋免费抽", @"免费抽福袋", @"免费抽", @"抽福袋", @"幸运抽"]);
+        if (badge) {
+            // 成功参与后 g_joinedLockUntil 会挡住一段时间；否则每 3 秒重试
+            if (nowTs >= g_joinedLockUntil && nowTs - lastBadgeTap >= 3.0) {
+                lastBadgeTap = nowTs;
+                sf_log(@"[UI] 发现福袋入口 → 尝试点击（3 秒重试模式）");
                 if (sf_tryUIClick()) {
-                    g_joined = YES;
-                    g_lastJoinAt = [NSDate date];
-                    g_joinedLockUntil = nowTs + 360;   // 6 分钟内不重复点
                     g_rounds += 1;
-                    sf_log(@"第 %ld 轮参与（UI 入口）", (long)g_rounds);
-                    [SFOverlay updateStatus:@"已点击参与"];
-                    return;
+                    sf_log(@"第 %ld 轮点击福袋入口", (long)g_rounds);
                 }
-            } else if (nowTs - lastDump >= 8.0) {
-                // 找不到入口时，每 8 秒把可见文字打一次，便于调关键词
-                lastDump = nowTs;
-                sf_log(@"[UI] 未见福袋入口，当前文字：%@", sf_windowTextDump(SFKeyWindow()));
             }
+        } else if (nowTs - lastDump >= 8.0) {
+            lastDump = nowTs;
+            sf_log(@"[UI] 未见福袋入口，当前文字：%@", sf_windowTextDump(SFKeyWindow()));
         }
     }
 
