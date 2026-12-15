@@ -133,6 +133,8 @@ static BOOL sf_replayJoin(void);
 static BOOL sf_haveJoinTemplate(void);
 static BOOL sf_tapView(UIView *v);
 static BOOL sf_tryUIClick(void);
+static BOOL sf_synthTap(UIView *v);
+static BOOL sf_directTouches(UIView *v);
 static UIWindow *SFKeyWindow(void);
 static BOOL sf_isOverlayView(UIView *v);
 static void sf_collect(UIView *root, NSMutableArray *out, Class cls);
@@ -876,7 +878,17 @@ static BOOL sf_tapView(UIView *v) {
         }
     }
 
-    sf_log(@"[UI] 找不到可点击入口 class=%@", NSStringFromClass([v class]));
+    // 4. Lynx / 自绘控件：合成真实触摸
+    sf_log(@"[UI] 无原生入口，尝试合成触摸 class=%@", NSStringFromClass([v class]));
+    if (sf_synthTap(v)) {
+        sf_log(@"[UI] 合成触摸已发出");
+        return YES;
+    }
+
+    // 5. 直接 touchesBegan/Ended
+    if (sf_directTouches(v)) return YES;
+
+    sf_log(@"[UI] 所有点击方式均失败 class=%@", NSStringFromClass([v class]));
     return NO;
 }
 
@@ -947,6 +959,86 @@ static BOOL sf_tryUIClick(void) {
         // 5. 没找到参与按钮 —— 把面板文字全打出来做诊断
         sf_log(@"[UI] 面板上未找到参与按钮，当前界面文字：%@", sf_windowTextDump(SFKeyWindow()));
     });
+    return YES;
+}
+
+
+// ===== 合成真实触摸：能点 Lynx / 自绘控件 =====
+// Lynx 面板没有 UIControl、没有手势，只能靠合成 UITouch + UIEvent 走 sendEvent。
+
+static void sf_kvcSet(id obj, NSArray<NSString *> *keys, id val) {
+    for (NSString *k in keys) {
+        @try { [obj setValue:val forKey:k]; return; } @catch (__unused NSException *e) { }
+    }
+}
+
+static UIEvent *sf_newTouchEvent(void) {
+    SEL sel = NSSelectorFromString(@"_touchesEvent");
+    if ([UIApplication.sharedApplication respondsToSelector:sel]) {
+        return ((id (*)(id, SEL))objc_msgSend)(UIApplication.sharedApplication, sel);
+    }
+    return nil;
+}
+
+static UITouch *sf_makeTouch(UIWindow *win, UIView *view, CGPoint pt, NSUInteger phase) {
+    UITouch *t = [[UITouch alloc] init];
+    sf_kvcSet(t, @[@"view", @"_view"], view);
+    sf_kvcSet(t, @[@"window", @"_window"], win);
+    sf_kvcSet(t, @[@"tapCount", @"_tapCount"], @(1));
+    NSValue *loc = [NSValue valueWithCGPoint:pt];
+    sf_kvcSet(t, @[@"locationInWindow", @"_locationInWindow"], loc);
+    sf_kvcSet(t, @[@"previousLocationInWindow", @"_previousLocationInWindow"], loc);
+    sf_kvcSet(t, @[@"phase", @"_phase"], @(phase));
+    sf_kvcSet(t, @[@"timestamp", @"_timestamp"], @([[NSDate date] timeIntervalSince1970]));
+    return t;
+}
+
+static BOOL sf_sendTouch(UIWindow *win, UIView *view, CGPoint pt, NSUInteger phase) {
+    UIEvent *event = sf_newTouchEvent();
+    if (!event) return NO;
+    UITouch *touch = sf_makeTouch(win, view, pt, phase);
+    SEL addSel = NSSelectorFromString(@"_addTouch:forDelayedDelivery:");
+    if ([event respondsToSelector:addSel]) {
+        ((void (*)(id, SEL, id, BOOL))objc_msgSend)(event, addSel, touch, NO);
+    }
+    [UIApplication.sharedApplication sendEvent:event];
+    return YES;
+}
+
+// 合成一次完整点击（began → ended）
+static BOOL sf_synthTap(UIView *v) {
+    if (!v) return NO;
+    UIWindow *win = v.window;
+    if (!win) return NO;
+
+    CGPoint pt = [v.superview convertPoint:v.center toView:nil];
+    sf_log(@"[UI] 合成触摸 @ (%.0f,%.0f) 目标=%@", pt.x, pt.y, NSStringFromClass([v class]));
+
+    BOOL ok = sf_sendTouch(win, v, pt, 0);   // began
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        sf_sendTouch(win, v, pt, 3);         // ended
+        sf_log(@"[UI] 合成触摸结束");
+    });
+    return ok;
+}
+
+// 直接调 touchesBegan/Ended（某些引擎吃这一套）
+static BOOL sf_directTouches(UIView *v) {
+    if (!v) return NO;
+    UIWindow *win = v.window;
+    if (!win) return NO;
+    CGPoint pt = [v.superview convertPoint:v.center toView:nil];
+    UIEvent *event = sf_newTouchEvent();
+    if (!event) return NO;
+
+    UITouch *t1 = sf_makeTouch(win, v, pt, 0);
+    UITouch *t2 = sf_makeTouch(win, v, pt, 3);
+    NSSet *s1 = [NSSet setWithObject:t1];
+    NSSet *s2 = [NSSet setWithObject:t2];
+    @try { [v touchesBegan:s1 withEvent:event]; } @catch (__unused NSException *e) { }
+    @try { [v touchesEnded:s2 withEvent:event]; } @catch (__unused NSException *e) { }
+    sf_log(@"[UI] 直接 touchesBegan/Ended 已发");
     return YES;
 }
 
