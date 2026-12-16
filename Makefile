@@ -34,8 +34,8 @@ LDFLAGS       = \
     -framework Foundation \
     -framework UIKit \
     -framework CoreFoundation \
-    -framework CoreGraphics
-
+    -framework CoreGraphics \
+    -framework IOKit
 .PHONY: all build strip sign verify install clean debug
 
 all: build

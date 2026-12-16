@@ -26,6 +26,25 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <string.h>
+#include <mach/mach_time.h>
+
+// ---- IOHIDEvent（IOKit 私有符号，iOS SDK 无公开头文件）----
+// IOHIDEvent 就是 iOS 的系统级触摸注入，等价 adb shell input tap。
+typedef struct __IOHIDEvent *IOHIDEventRef;
+typedef double IOHIDFloat;
+
+extern IOHIDEventRef IOHIDEventCreateDigitizerEvent(
+    CFAllocatorRef allocator, uint64_t timeStamp, uint32_t type,
+    uint32_t index, uint32_t identity, uint32_t eventMask, uint32_t buttonMask,
+    IOHIDFloat x, IOHIDFloat y, IOHIDFloat z,
+    IOHIDFloat tipPressure, IOHIDFloat barrelPressure,
+    Boolean range, Boolean touch, uint32_t options);
+
+extern void IOHIDEventSetIntegerValue(IOHIDEventRef event, uint32_t field, CFIndex value);
+
+#define kIOHIDEventFieldDigitizerIsDisplayIntegrated 0x00190000u
+#define kIOHIDDigitizerHandType 3u
+#define kIOHIDDigitizerMaskRangeTouch 0x03u
 
 @interface SFOverlay : NSObject
 + (void)install;                          // 挂到 keyWindow，装不上会自动重试
@@ -139,6 +158,8 @@ static BOOL sf_accessibilityTap(UIView *v);
 static void sf_logAncestors(UIView *v);
 static BOOL sf_selectInTableView(UIView *v);
 static BOOL sf_coordinateTap(UIView *v);
+static BOOL sf_inLotteryContext(UIView *v);
+static NSString *sf_ancestorSig(UIView *v, int depth);
 static UIWindow *SFKeyWindow(void);
 static BOOL sf_isOverlayView(UIView *v);
 static void sf_collect(UIView *root, NSMutableArray *out, Class cls);
@@ -835,6 +856,51 @@ static UIView *sf_clickTarget(UIView *v) {
 }
 
 // 模拟点击：UIControl → 手势 target/action → 兄弟 UIButton
+// ===== IOHIDEvent 系统级点击（iOS 版 adb input tap）=====
+static void sf_enqueueHID(IOHIDEventRef ev) {
+    SEL enq = NSSelectorFromString(@"_enqueueHIDEvent:");
+    if (![UIApplication.sharedApplication respondsToSelector:enq]) {
+        enq = NSSelectorFromString(@"_handleHIDEvent:");
+    }
+    if (![UIApplication.sharedApplication respondsToSelector:enq]) {
+        sf_log(@"[HID] UIApplication 无 HID 入队方法");
+        return;
+    }
+    @try { ((void (*)(id, SEL, IOHIDEventRef))objc_msgSend)(UIApplication.sharedApplication, enq, ev); }
+    @catch (__unused NSException *e) { }
+}
+
+static BOOL sf_hidTap(CGFloat x, CGFloat y) {
+    static NSTimeInterval last = 0;
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (now - last < 5.0) return NO;   // 5 秒冷却
+    last = now;
+
+    IOHIDEventRef down = IOHIDEventCreateDigitizerEvent(
+        kCFAllocatorDefault, mach_absolute_time(), kIOHIDDigitizerHandType,
+        0, 2, kIOHIDDigitizerMaskRangeTouch, 0,
+        x, y, 0, 1.0, 0, true, true, 0);
+    if (!down) { sf_log(@"[HID] 创建 down 事件失败"); return NO; }
+    IOHIDEventSetIntegerValue(down, kIOHIDEventFieldDigitizerIsDisplayIntegrated, 1);
+    sf_enqueueHID(down);
+    CFRelease(down);
+    sf_log(@"[HID] down @ (%.0f,%.0f)", x, y);
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.03 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        IOHIDEventRef up = IOHIDEventCreateDigitizerEvent(
+            kCFAllocatorDefault, mach_absolute_time(), kIOHIDDigitizerHandType,
+            0, 2, kIOHIDDigitizerMaskRangeTouch, 0,
+            x, y, 0, 0, 0, false, false, 0);
+        if (!up) return;
+        IOHIDEventSetIntegerValue(up, kIOHIDEventFieldDigitizerIsDisplayIntegrated, 1);
+        sf_enqueueHID(up);
+        CFRelease(up);
+        sf_log(@"[HID] up");
+    });
+    return YES;
+}
+
 static BOOL sf_tapView(UIView *v) {
     if (!v) return NO;
 
@@ -882,15 +948,20 @@ static BOOL sf_tapView(UIView *v) {
         }
     }
 
-    // 4. 无障碍激活（安全，不注入系统事件）
-    sf_log(@"[UI] 无原生入口，尝试无障碍激活 class=%@", NSStringFromClass([v class]));
+    // 4. IOHIDEvent 系统级点击（= iOS 的 adb input tap，穿一切 UI 框架）
+    {
+        CGPoint pt = [v.superview convertPoint:v.center toView:nil];
+        sf_log(@"[UI] 尝试 IOHIDEvent 系统点击 @ (%.0f,%.0f) 目标=%@",
+               pt.x, pt.y, NSStringFromClass([v class]));
+        if (sf_hidTap(pt.x, pt.y)) return YES;
+    }
+
+    // 5. 无障碍激活
+    sf_log(@"[UI] 尝试无障碍激活 class=%@", NSStringFromClass([v class]));
     if (sf_accessibilityTap(v)) return YES;
 
-    // 5. 表格 cell 程序化点击（福袋在 UITableViewCell 里）
+    // 6. 表格 cell 程序化点击（兜底）
     if (sf_selectInTableView(v)) return YES;
-
-    // 6. 坐标点击（按键精灵式：在文字坐标上点一下）
-    if (sf_coordinateTap(v)) return YES;
 
     // 7. 诊断祖先链
     sf_logAncestors(v);
@@ -1178,12 +1249,17 @@ static BOOL sf_coordinateTap(UIView *v) {
 
     UIWindow *win = v.window;
     CGPoint pt = [v.superview convertPoint:v.center toView:nil];
-    sf_log(@"[UI] 坐标点击 @ (%.0f,%.0f) 目标=%@", pt.x, pt.y, NSStringFromClass([v class]));
+
+    // 关键：触摸要投给 hitTest 命中的视图（真正接收触摸的容器，通常是 LynxView），
+    // 不是文字那个 LynxTextView —— 后者不处理触摸。
+    UIView *hit = [win hitTest:pt withEvent:nil] ?: v;
+    sf_log(@"[UI] 坐标点击 @ (%.0f,%.0f) 文字=%@ 命中=%@",
+           pt.x, pt.y, NSStringFromClass([v class]), NSStringFromClass([hit class]));
 
     UIEvent *event = sf_newTouchEvent();
     if (!event) { sf_log(@"[UI] 拿不到 _touchesEvent"); return NO; }
 
-    UITouch *touch = sf_makeTouch(win, v, pt, 0);   // began
+    UITouch *touch = sf_makeTouch(win, hit, pt, 0);   // began
     SEL addSel = NSSelectorFromString(@"_addTouch:forDelayedDelivery:");
     if ([event respondsToSelector:addSel]) {
         @try { ((void (*)(id, SEL, id, BOOL))objc_msgSend)(event, addSel, touch, NO); }
@@ -1201,6 +1277,35 @@ static BOOL sf_coordinateTap(UIView *v) {
         } @catch (__unused NSException *e) { }
     });
     return YES;
+}
+
+
+// ===== 彩票容器判定：只有处在真福袋容器里的「免费抽」才算数 =====
+// 首页/活动页里零散的「免费抽」文字不算，避免误匹配。
+static BOOL sf_inLotteryContext(UIView *v) {
+    for (UIView *cur = v; cur; cur = cur.superview) {
+        NSString *cn = NSStringFromClass([cur class]);
+        if ([cn containsString:@"ShortTouch"] ||
+            [cn containsString:@"Lottery"] ||
+            [cn containsString:@"LuckyBag"] ||
+            [cn containsString:@"AnnieXCard"] ||
+            [cn containsString:@"Fudai"] ||
+            [cn containsString:@"LynxItem"] ||
+            [cn containsString:@"LiveLottery"]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+// 打出命中元素的祖先链（前 8 层），判断它在哪个容器
+static NSString *sf_ancestorSig(UIView *v, int depth) {
+    NSMutableString *m = [NSMutableString new];
+    int d = 0;
+    for (UIView *cur = v; cur && d < depth; cur = cur.superview, d++) {
+        [m appendFormat:@"%@<-", NSStringFromClass([cur class])];
+    }
+    return m;
 }
 
 #pragma mark - task 请求捕获
@@ -1531,10 +1636,18 @@ static void sf_onTick(void) {
         UIView *badge = sf_scanText(SFKeyWindow(),
             @[@"福袋免费抽", @"免费抽福袋", @"免费抽", @"抽福袋", @"幸运抽"]);
         if (badge) {
-            // 成功参与后 g_joinedLockUntil 会挡住一段时间；否则每 3 秒重试
-            if (nowTs >= g_joinedLockUntil && nowTs - lastBadgeTap >= 3.0) {
+            BOOL okCtx = sf_inLotteryContext(badge);
+            static NSString *lastCtxLog = nil;
+            NSString *sig = sf_ancestorSig(badge, 6);
+            if (!okCtx) {
+                // 不在彩票容器里 —— 判为误匹配，不点，只记一次
+                if (![sig isEqualToString:lastCtxLog ?: @""]) {
+                    lastCtxLog = sig;
+                    sf_log(@"[UI] 命中「免费抽」但不在彩票容器，跳过。祖先:%@", sig);
+                }
+            } else if (nowTs >= g_joinedLockUntil && nowTs - lastBadgeTap >= 3.0) {
                 lastBadgeTap = nowTs;
-                sf_log(@"[UI] 发现福袋入口 → 尝试点击（3 秒重试模式）");
+                sf_log(@"[UI] 真福袋入口（容器已验证）→ 尝试点击。祖先:%@", sig);
                 if (sf_tryUIClick()) {
                     g_rounds += 1;
                     sf_log(@"第 %ld 轮点击福袋入口", (long)g_rounds);
