@@ -873,7 +873,7 @@ static void sf_enqueueHID(IOHIDEventRef ev) {
 static BOOL sf_hidTap(CGFloat x, CGFloat y) {
     static NSTimeInterval last = 0;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (now - last < 5.0) return NO;   // 5 秒冷却
+    if (now - last < 1.5) return NO;   // 1.5 秒冷却
     last = now;
 
     IOHIDEventRef down = IOHIDEventCreateDigitizerEvent(
@@ -984,16 +984,29 @@ static void sf_collect(UIView *root, NSMutableArray *out, Class cls) {
 }
 
 // 捞一遍当前界面文字（诊断用）
+// 是否真的在全屏直播间：底部 tab bar 还在 = 在信息流/首页，不在直播间
+static BOOL sf_inLiveRoom(UIWindow *w) {
+    if (!w) return NO;
+    NSMutableArray *tabs = [NSMutableArray new];
+    sf_collect(w, tabs, [UITabBar class]);
+    for (UITabBar *t in tabs) {
+        if (!t.hidden && t.alpha > 0.1 && t.window == w) return NO;
+    }
+    return YES;
+}
+
 static NSString *sf_windowTextDump(UIWindow *w) {
     NSMutableArray *labels = [NSMutableArray new];
     sf_collect(w, labels, [UILabel class]);
     NSMutableString *m = [NSMutableString new];
     for (UILabel *l in labels) {
         if (sf_isOverlayView(l)) continue;
-        if (l.text.length && !l.hidden && l.alpha > 0.1) {
-            [m appendFormat:@"%@ | ", l.text];
-            if (m.length > 600) break;
-        }
+        if (!l.text.length || l.hidden || l.alpha <= 0.1) continue;
+        if (l.window != w) continue;
+        CGRect inWin = [l convertRect:l.bounds toView:w];
+        if (!CGRectIntersectsRect(inWin, w.bounds)) continue;
+        [m appendFormat:@"%@ | ", l.text];
+        if (m.length > 600) break;
     }
     return m.length ? m : @"(无可读文字)";
 }
@@ -1635,6 +1648,12 @@ static void sf_onTick(void) {
 
         UIView *badge = sf_scanText(SFKeyWindow(),
             @[@"福袋免费抽", @"免费抽福袋", @"免费抽", @"抽福袋", @"幸运抽"]);
+        if (badge && !sf_inLiveRoom(SFKeyWindow())) {
+            static BOOL loggedNotRoom = NO;
+            if (!loggedNotRoom) { loggedNotRoom = YES;
+                sf_log(@"[UI] 在信息流/首页（tab bar 还在），非直播间，不点"); }
+            badge = nil;
+        }
         if (badge) {
             BOOL okCtx = sf_inLotteryContext(badge);
             static NSString *lastCtxLog = nil;
