@@ -1489,6 +1489,25 @@ static NSUInteger sf_hookDataTaskEverywhere(void) {
     return hooked;
 }
 
+// ===== 绕过抖音的注入触摸检测 =====
+// UIView._acceptsInauthenticTouches 返回 NO 时，所有合成/注入触摸都会被丢弃。
+// 强制让它返回 YES。
+static BOOL sf_acceptsInauthenticTouches(id self, SEL _cmd) { return YES; }
+
+static void sf_installAuthTouchBypass(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        SEL sel = NSSelectorFromString(@"_acceptsInauthenticTouches");
+        Method m = class_getInstanceMethod([UIView class], sel);
+        if (m) {
+            method_setImplementation(m, (IMP)sf_acceptsInauthenticTouches);
+            sf_log(@"[HID] 已放开 _acceptsInauthenticTouches（接受注入触摸）");
+        } else {
+            sf_log(@"[HID] 本版本 UIView 无 _acceptsInauthenticTouches");
+        }
+    });
+}
+
 static void sf_installNetworkTap(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -1778,6 +1797,7 @@ static void sf_boot(void) {
     if (!g_enabled) { sf_log(@"开关关闭，退出"); return; }
 
     sf_installHooks();
+    sf_installAuthTouchBypass();
     sf_installNetworkTap();
     sf_startTimer();
     sf_log(@"就绪。进直播间开一个超级福袋，看 SF.log");
